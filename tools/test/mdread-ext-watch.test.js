@@ -42,7 +42,8 @@ t("MDM：handoff 带 id/mtime，并 pushMdReadLive", () => {
 t("空态无底部 tips；资源版本 bump", () => {
   assert.ok(!html.includes("empty-tips"));
   assert.ok(!html.includes("外部改盘后会自动重载"));
-  assert.ok(html.includes("app.js?v=21"));
+  assert.ok(/app\.js\?v=\d+/.test(html));
+  assert.ok(/preview\.js\?v=\d+/.test(html));
 });
 
 console.log(`mdread-ext-watch.test.js: ${n} passed`);

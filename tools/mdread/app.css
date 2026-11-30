@@ -642,6 +642,7 @@ body.theme-modal-open { overflow: hidden; }
 .preview table { border-collapse: collapse; width: 100%; }
 .preview th, .preview td { border: 1px solid var(--line); padding: 0.3rem 0.55rem; }
 .preview img { max-width: 100%; height: auto; }
+.preview img.mdm-img-missing { min-height: 28px; border: 1px dashed var(--line); opacity: 0.85; }
 .preview blockquote {
   border-left: 3px solid var(--line);
   margin: 0;

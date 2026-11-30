@@ -301,6 +301,8 @@
     source.mdmId = "";
     source.fileMtime = 0;
     source.watchText = "";
+    mdmDirHandleTried = false;
+    mdmDirHandleCache = null;
   }
 
   function startExternalWatch() {
@@ -438,6 +440,113 @@
     })();
   }
 
+  /** 与 MDM 共用同一 IndexedDB，读 assets/ 与文件夹句柄 */
+  const MDM_IDB_NAME = "devtools-mdm";
+  const MDM_IDB_VER = 3;
+  const MDM_DIR_KEY = "mdm-dir-handle";
+  let mdmDbPromise = null;
+  let mdmDirHandleCache = null;
+  let mdmDirHandleTried = false;
+
+  function openMdmIdb() {
+    if (mdmDbPromise) return mdmDbPromise;
+    mdmDbPromise = new Promise((resolve, reject) => {
+      const req = indexedDB.open(MDM_IDB_NAME, MDM_IDB_VER);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error || new Error("无法打开 MDM 存储"));
+      // 不在此建库：阅读页只读；库不存在则失败并由调用方忽略
+    });
+    return mdmDbPromise;
+  }
+
+  async function mdmIdbGet(store, key) {
+    const db = await openMdmIdb();
+    if (!db.objectStoreNames.contains(store)) return undefined;
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(store, "readonly");
+      const req = tx.objectStore(store).get(key);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async function getMdmDirHandle() {
+    if (mdmDirHandleTried) return mdmDirHandleCache;
+    mdmDirHandleTried = true;
+    try {
+      const handle = await mdmIdbGet("kv", MDM_DIR_KEY);
+      if (!handle) return null;
+      if (typeof handle.queryPermission === "function") {
+        let perm = await handle.queryPermission({ mode: "read" });
+        if (perm !== "granted" && typeof handle.requestPermission === "function") {
+          // 同域刚从 MDM 点开时常仍可授权；失败则退回 IDB assets
+          try {
+            perm = await handle.requestPermission({ mode: "read" });
+          } catch (_) {
+            perm = "denied";
+          }
+        }
+        if (perm !== "granted") return null;
+      }
+      mdmDirHandleCache = handle;
+      return handle;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function readBlobFromDirHandle(root, rel) {
+    const parts = String(rel || "")
+      .split("/")
+      .filter((p) => p && p !== ".");
+    if (!parts.length || !root) throw new Error("空路径");
+    let dir = root;
+    for (let i = 0; i < parts.length - 1; i++) {
+      dir = await dir.getDirectoryHandle(parts[i]);
+    }
+    const fh = await dir.getFileHandle(parts[parts.length - 1]);
+    return await fh.getFile();
+  }
+
+  async function readAssetFromMdm(rel) {
+    const dir = await getMdmDirHandle();
+    if (dir) {
+      try {
+        return await readBlobFromDirHandle(dir, rel);
+      } catch (_) {
+        /* 目录里没有再试 IDB */
+      }
+    }
+    const rec = await mdmIdbGet("assets", rel);
+    if (!rec) return null;
+    return rec instanceof Blob ? rec : new Blob([rec]);
+  }
+
+  async function readAssetFromFileParent(rel) {
+    const fh = source.handle;
+    if (!fh || typeof fh.getParent !== "function") return null;
+    try {
+      const parent = await fh.getParent();
+      if (!parent) return null;
+      return await readBlobFromDirHandle(parent, rel);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function resolveAssetBlob(rel) {
+    const clean = window.DevToolsMdReadPreview?.sanitizeRelPath?.(rel) || String(rel || "").replace(/^\.\//, "");
+    if (!clean) return null;
+    if (source.kind === "mdm") {
+      return await readAssetFromMdm(clean);
+    }
+    if (source.kind === "handle") {
+      return await readAssetFromFileParent(clean);
+    }
+    // 粘贴 / 无 handle 的 File：没有资源根，无法解析相对路径
+    return null;
+  }
+
   async function ensureEngine() {
     if (engine) return engine;
     const API = window.DevToolsMdReadPreview;
@@ -446,6 +555,7 @@
       preview: previewEl,
       outline: outlineBody,
       toast,
+      resolveAsset: (rel) => resolveAssetBlob(rel),
     });
     await engine.ready();
     return engine;
@@ -465,6 +575,7 @@
     showDocUi(true);
     try {
       const eng = await ensureEngine();
+      eng.setResolveAsset?.((rel) => resolveAssetBlob(rel));
       await eng.render(src);
     } catch (err) {
       setError(err?.message || String(err));
@@ -648,6 +759,9 @@
     source.mdmId = id;
     source.fileMtime = Number(handoff.fileMtime) || Number(handoff.t) || Date.now();
     source.watchText = String(handoff.text ?? "");
+    // 新交接：允许重新探测 MDM 文件夹权限
+    mdmDirHandleTried = false;
+    mdmDirHandleCache = null;
     void openText(source.watchText, handoff.title ? `${handoff.title}.md` : "from-mdm.md", {
       keepSource: true,
     }).then(() => {
