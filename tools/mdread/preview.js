@@ -717,14 +717,97 @@
     });
   }
 
+  function isRelativeRef(v) {
+    return Boolean(v) && !/^(https?:|data:|blob:|#|mailto:|tel:|\/\/)/i.test(v);
+  }
+
+  /** 规范化相对资源路径；拒绝穿越。与 mdm-pure.sanitizeRelPath 对齐。 */
+  function sanitizeRelPath(ref) {
+    let s = String(ref || "").trim().replace(/\\/g, "/");
+    if (!s) return null;
+    s = s.replace(/[?#].*$/, "");
+    if (!s || !isRelativeRef(s)) return null;
+    if (/^[a-zA-Z]:/.test(s)) return null;
+    s = s.replace(/^\.\//, "").replace(/^\/+/, "");
+    const parts = s.split("/").filter((p) => p && p !== ".");
+    if (!parts.length) return null;
+    if (parts.some((p) => p === ".." || p.includes("\0"))) return null;
+    return parts.join("/");
+  }
+
   /**
-   * @param {{ preview: HTMLElement, outline?: HTMLElement|null, toast?: (s:string)=>void }} opts
+   * 把预览里相对路径媒体换成 blob URL（与 MDM resolvePreviewAssets 同契约）。
+   * @param {HTMLElement} root
+   * @param {(rel: string) => Promise<Blob|null|undefined>} resolveAsset
+   * @param {Map<string, string>} urlCache
+   */
+  async function resolvePreviewAssets(root, resolveAsset, urlCache) {
+    if (!root || typeof resolveAsset !== "function") return;
+    const nodes = [...root.querySelectorAll("img, video, audio, source, a[href]")];
+    for (const el of nodes) {
+      const attr = el.tagName === "A" ? "href" : "src";
+      const v = el.getAttribute(attr) || "";
+      if (!isRelativeRef(v)) continue;
+      const rel = sanitizeRelPath(v);
+      if (!rel) continue;
+      if (urlCache.has(rel)) {
+        el.setAttribute(attr, urlCache.get(rel));
+        el.setAttribute("data-mdread-asset", rel);
+        continue;
+      }
+      try {
+        const blob = await resolveAsset(rel);
+        if (!blob) throw new Error("missing");
+        const url = URL.createObjectURL(blob);
+        urlCache.set(rel, url);
+        if (urlCache.size > 80) {
+          const first = urlCache.keys().next().value;
+          try {
+            URL.revokeObjectURL(urlCache.get(first));
+          } catch (_) {}
+          urlCache.delete(first);
+        }
+        el.setAttribute(attr, url);
+        el.setAttribute("data-mdread-asset", rel);
+        if (el.tagName === "A") {
+          el.setAttribute("download", rel.split("/").pop() || "");
+          el.setAttribute("target", "_blank");
+          el.setAttribute("rel", "noopener noreferrer");
+        }
+      } catch (_) {
+        if (el.tagName === "IMG") {
+          el.classList.add("mdm-img-missing");
+          if (!el.alt) el.alt = `图片缺失：${rel}`;
+        }
+      }
+    }
+  }
+
+  function revokeAssetUrls(urlCache) {
+    if (!urlCache) return;
+    for (const url of urlCache.values()) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch (_) {}
+    }
+    urlCache.clear();
+  }
+
+  /**
+   * @param {{
+   *   preview: HTMLElement,
+   *   outline?: HTMLElement|null,
+   *   toast?: (s:string)=>void,
+   *   resolveAsset?: (rel: string) => Promise<Blob|null|undefined>
+   * }} opts
    */
   function createPreview(opts) {
     const preview = opts.preview;
     const outline = opts.outline || null;
     const toast = opts.toast || (() => {});
+    let resolveAsset = typeof opts.resolveAsset === "function" ? opts.resolveAsset : null;
     let md = null;
+    const assetUrlCache = new Map();
     const lb = createLightbox(toast);
     bindPreviewClicks(preview, lb, toast);
 
@@ -740,17 +823,25 @@
         await ensureVendors();
         md = createMd();
       },
+      setResolveAsset(fn) {
+        resolveAsset = typeof fn === "function" ? fn : null;
+      },
       async render(text) {
         await ensureVendors();
         if (!md) md = createMd();
+        revokeAssetUrls(assetUrlCache);
         preview.innerHTML = renderMarkdown(md, text);
         applyTaskLists(preview);
         applyHeadingAnchors(preview);
         await renderMermaid(preview, toast);
+        if (resolveAsset) {
+          await resolvePreviewAssets(preview, resolveAsset, assetUrlCache);
+        }
         decorateTools(preview);
         buildOutline(preview, outline);
       },
       clear() {
+        revokeAssetUrls(assetUrlCache);
         preview.innerHTML = "";
         if (outline) outline.innerHTML = "";
         lb.close();
@@ -758,5 +849,13 @@
     };
   }
 
-  window.DevToolsMdReadPreview = { createPreview, ensureVendors, escapeHtml, slugify };
+  window.DevToolsMdReadPreview = {
+    createPreview,
+    ensureVendors,
+    escapeHtml,
+    slugify,
+    isRelativeRef,
+    sanitizeRelPath,
+    resolvePreviewAssets,
+  };
 })();
