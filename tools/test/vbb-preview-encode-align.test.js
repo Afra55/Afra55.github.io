@@ -487,6 +487,37 @@ t("未贴采样须吸到最近 CTS，禁止毫秒取整留下 3.008 缝", () => 
   assert.ok(vtrim.includes("snapToEncodeClock(Number(c.start)"), "完成提交红柄须再吸");
 });
 
+t("越过末采样的半开上界不要吸回末帧 CTS", () => {
+  const { alignTrimSecToSamples, keepRangesForEncode } = {
+    ...loadTimelineHelpers(),
+    ...loadKeepFns(loadMp4Api()),
+  };
+  const nFrames = 90;
+  const cts = Float64Array.from({ length: nFrames }, (_, i) => i / 30);
+  const tl = { fps: 30, ctsSec: cts, mediaCtsSec: Float64Array.from(cts) };
+  const last = cts[nFrames - 1];
+  const hi = last + 1 / 30;
+  const sampleIndexAtSec = (timeline, sec) => {
+    const arr = timeline.ctsSec;
+    const t = Math.max(0, Number(sec) || 0);
+    let ans = 0;
+    for (let i = 0; i < arr.length; i++) {
+      if (arr[i] <= t + 1e-9) ans = i;
+      else break;
+    }
+    return ans;
+  };
+  const q = alignTrimSecToSamples(hi, tl, sampleIndexAtSec);
+  assert.ok(q > last + 1e-3, `半开上界被吸回末帧：q=${q} last=${last}`);
+  const keeps = keepRangesForEncode(
+    { trimStart: 0, trimEnd: q, srcFps: 30, cutouts: [] },
+    hi + 1,
+    tl
+  );
+  assert.strictEqual(keeps.length, 1);
+  assert.strictEqual(keeps[0].endF, nFrames, `末帧被黄柄提交丢掉 endF=${keeps[0].endF}`);
+});
+
 t("采样点保留全精度：毫秒取整会让删中间接点退回上一帧", () => {
   const { alignTrimSecToSamples, keepRangesForEncode } = {
     ...loadTimelineHelpers(),

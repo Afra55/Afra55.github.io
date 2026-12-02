@@ -87,8 +87,8 @@
 
   /**
    * 手柄秒：已落在采样 CTS 上就保留全精度。
-   * 毫秒取整会落到该 CTS 之前，sampleIndexAtSec 退回上一帧（删中间 + 被吸回）。
-   * 不在采样点上仍取整到毫秒，只去掉浮点噪点。
+   * 两枚采样之间吸到更近的一枚（消掉 3.008 这种缝）。
+   * 越过末采样的半开上界不要吸回末帧 CTS，否则黄柄 trimEnd 少最后一帧。
    */
   function alignTrimSecToSamples(raw, timeline, sampleIndexAtSec) {
     const t = Number(raw);
@@ -109,8 +109,7 @@
     if (Number.isFinite(cts) && Number.isFinite(nxt)) {
       return Math.abs(nxt - t) < Math.abs(cts - t) ? nxt : cts;
     }
-    if (Number.isFinite(cts)) return cts;
-    if (Number.isFinite(nxt)) return nxt;
+    // 没有下一枚采样：t 在末帧之后，是半开上界（last+本地时长），不是再删一帧。
     return Math.round(t * 1000) / 1000;
   }
 
@@ -1662,7 +1661,7 @@
       return next;
     }
 
-    /** 采样点保留全精度；其余毫秒对齐，避免浮点噪点把删中间接点吸回上一帧 */
+    /** 采样缝吸最近 CTS；越过末采样的半开上界只去浮点噪点，不吸回末帧 */
     function quantizeTrimSec(t) {
       const raw = clamp(t, 0, duration);
       const api = window.DevToolsMp4Timeline;
