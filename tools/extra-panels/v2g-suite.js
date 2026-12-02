@@ -11868,14 +11868,6 @@
         try {
           vbbVideo.pause();
         } catch (_) {}
-        // 回锁末保留帧帧内，丢掉已入队的删段帧（early 则先钉到末帧再等）
-        if (Number.isFinite(hold.parkSec)) {
-          try {
-            const dur = vbbVideoDuration();
-            const park = Number(hold.parkSec);
-            vbbVideo.currentTime = dur > 0 ? Math.min(dur, Math.max(0, park)) : Math.max(0, park);
-          } catch (_) {}
-        }
         vbbEditEndCutTimer = window.setTimeout(() => {
           vbbEditEndCutTimer = 0;
           if (!vbbEditHold || vbbEditHold.gen !== gen) return;
@@ -11906,10 +11898,9 @@
           if (!vbbVideo || vbbVideo.paused || vbbBusy) return;
           const mt = Number(meta?.mediaTime);
           if (Number.isFinite(mt)) vbbLastPresentedMediaTime = mt;
-          // 先 hold（含倒数第二帧提前臂），再 enforce——漏 hold 时 enforce 按帧号清删段
-          if (holdVbbEditAtKeepBoundary(mt, meta)) return;
           enforceVbbEditPlaybackWindow(Number.isFinite(mt) ? mt : undefined);
           if (!vbbVideo.paused) {
+            if (holdVbbEditAtKeepBoundary(mt, meta)) return;
             if (Number.isFinite(mt)) scheduleVbbEditEndCut(mt);
             try {
               vbbVideo.requestVideoFrameCallback(onFrame);

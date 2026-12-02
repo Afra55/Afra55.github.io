@@ -2370,12 +2370,6 @@
       const shownAt = Number(meta?.expectedDisplayTime) || 0;
       const lateMs = shownAt > 0 ? Math.max(0, performance.now() - shownAt) : 0;
       const waitMs = Math.max(0, (hold.remainSec / rate) * 1000 - lateMs);
-      // 回锁末保留帧帧内，丢掉已入队的删段帧（early 则先钉到末帧再等）
-      if (Number.isFinite(hold.parkSec)) {
-        try {
-          video.currentTime = Math.max(0, Number(hold.parkSec));
-        } catch (_) {}
-      }
       parkCutTimer = window.setTimeout(() => {
         parkCutTimer = 0;
         if (closed || boundaryHold?.gen !== gen) return;
@@ -2484,9 +2478,8 @@
         if (closed || gen !== playWindowGen || video.paused || playWindowLooping) return;
         const mt = Number(meta?.mediaTime);
         if (Number.isFinite(mt)) lastPresentedMediaTime = mt;
-        // 先 hold（含倒数第二帧提前臂），再 clip——与外预览同序
-        if (holdAtKeepBoundary(mt, meta)) return;
         if (clipPlayWindow(Number.isFinite(mt) ? mt : undefined)) return;
+        if (holdAtKeepBoundary(mt, meta)) return;
         // 无采样表回退：末帧 PTS 不变，要等到半开上界再切。已落在最后一枚保留采样上就预约（勿死卡 remain≤1/fps）
         const exclusive = exclusivePlayEndSec();
         const step = endKeepStepSec();
@@ -3685,11 +3678,7 @@
       const sF = Math.round(Number(keeps[i].startF));
       const eF = Math.round(Number(keeps[i].endF));
       if (!Number.isFinite(sF) || !Number.isFinite(eF)) return null;
-      const lastKeep = eF - 1;
-      // 末保留帧，或倒数第二帧提前臂（rVFC 漏掉 eF-1 时会闪删段首帧）
-      const onLast = idx === lastKeep && idx >= sF;
-      const earlyArm = idx === lastKeep - 1 && lastKeep - 1 >= sF && lastKeep >= sF;
-      if (!onLast && !earlyArm) continue;
+      if (idx !== eF - 1 || idx < sF) continue;
       const nxt = keeps[i + 1] || null;
       if (nxt && Math.round(Number(nxt.startF)) <= eF) return null;
       const target = nxt || keeps[0];
@@ -3699,25 +3688,11 @@
       if (!Number.isFinite(seekSec)) seekSec = Number(target.start) || 0;
       if (Number.isFinite(cap) && seekSec >= cap - 0.001) seekSec = Math.max(0, cap - 0.001);
       const tNext = eF < arr.length ? Number(arr[eF]) : Number(keeps[i].end);
-      // 提前臂：先钉到末保留帧帧内，再等满该帧显示时长，避免解码器把删段帧吐出来
-      let parkSec = NaN;
-      if (earlyArm && typeof mp4.frameSeekSec === "function") {
-        parkSec = Number(mp4.frameSeekSec(timeline, lastKeep));
-        if (Number.isFinite(cap) && parkSec >= cap - 0.001) parkSec = Math.max(0, cap - 0.001);
-      } else if (onLast && typeof mp4.frameSeekSec === "function") {
-        // 已在末帧：回锁帧内，丢掉已入队的下一帧
-        parkSec = Number(mp4.frameSeekSec(timeline, lastKeep));
-      }
-      const anchor = earlyArm
-        ? Number(arr[lastKeep])
-        : Math.max(mt, Number(arr[Math.max(sF, Math.min(lastKeep, idx))]));
       return {
         seekSec,
         nextStart: Number(target.start) || 0,
-        remainSec: Math.max(0, tNext - Math.max(mt, Number.isFinite(anchor) ? anchor : mt)),
+        remainSec: Math.max(0, tNext - Math.max(mt, Number(arr[idx]))),
         loop: !nxt,
-        parkSec: Number.isFinite(parkSec) ? parkSec : undefined,
-        early: Boolean(earlyArm),
       };
     }
     return null;

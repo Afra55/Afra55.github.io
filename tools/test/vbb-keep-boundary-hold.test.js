@@ -95,13 +95,10 @@ t("rVFC mediaTime 比 CTS 少几 µs 也认得末帧", () => {
   assert.ok(keepBoundaryHold(keeps, tl, tl.ctsSec[59] - 5e-6));
 });
 
-t("非末帧不停（倒数第三及更早）；倒数第二提前臂", () => {
+t("非末帧不停", () => {
   const tl = cfr(30, 600);
   const keeps = [keepOf(tl, 30, 60), keepOf(tl, 90, 120)];
-  assert.strictEqual(keepBoundaryHold(keeps, tl, tl.ctsSec[57]), null, "倒数第三不停");
-  const early = keepBoundaryHold(keeps, tl, tl.ctsSec[58]);
-  assert.ok(early && early.early === true, "倒数第二提前臂");
-  assert.ok(Number.isFinite(early.parkSec), "提前臂须带 parkSec");
+  assert.strictEqual(keepBoundaryHold(keeps, tl, tl.ctsSec[58]), null);
   assert.strictEqual(keepBoundaryHold(keeps, tl, tl.ctsSec[30]), null);
   assert.strictEqual(keepBoundaryHold(keeps, tl, tl.ctsSec[95]), null);
 });
@@ -146,15 +143,12 @@ t("VFR 静帧作 keep 末帧：停满真实时长（≡ GIF 里这帧的时长�
   assert.ok(close(h.seekSec, api.frameSeekSec(tl, 35)));
 });
 
-t("VFR 密集段：按本地帧距认帧；倒数第二提前臂、末帧正常停", () => {
+t("VFR 密集段：按本地帧距认帧，不按 1/平均fps 把几帧当一帧", () => {
   const tl = lowAvgVfr();
   assert.ok(tl.fps < 7, "夹具平均 fps 应很低");
   const keeps = [keepOf(tl, 30, 40), keepOf(tl, 45, 54)];
-  const early = keepBoundaryHold(keeps, tl, tl.ctsSec[38]);
-  assert.ok(early && early.early === true, "倒数第二提前臂防 rVFC 漏末帧");
-  const last = keepBoundaryHold(keeps, tl, tl.ctsSec[39]);
-  assert.ok(last && !last.early);
-  assert.ok(Number.isFinite(last.parkSec), "末帧回锁帧内");
+  assert.strictEqual(keepBoundaryHold(keeps, tl, tl.ctsSec[38]), null, "倒数第二帧不能被当成末帧");
+  assert.ok(keepBoundaryHold(keeps, tl, tl.ctsSec[39]));
 });
 
 t("armFramePainted：rVFC 来了立刻放行；不支持 rVFC 不等", async () => {
