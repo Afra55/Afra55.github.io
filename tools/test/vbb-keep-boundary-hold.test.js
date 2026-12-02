@@ -256,6 +256,10 @@ t("本地 concat 兜底：有采样表按 keep 帧号 frameRaw，不按时间换
   const m = sliceOf(vbb, "const tryPart = async (start0, end0, out, mode, sampleFrames)", "ok = await tryPart(");
   assert.ok(m.includes("const raw = useFrame && !useGrid && sampleFrames"));
   assert.ok(m.includes("sampleFrames.startF") && m.includes("sampleFrames.endF"));
+  // 有表禁 sec/ss：校准后 keep 秒不在容器时钟（无表分支仍可 sec/ss）
+  const modes = sliceOf(vbb, "有采样表：只走 demux 帧号", 'const tlApi = window.DevToolsMp4Timeline');
+  assert.ok(/\?\s*\["frameRaw", "frameGrid"\]/.test(modes), "有表只 frameRaw/frameGrid");
+  assert.ok(!modes.includes('["frameRaw", "frameGrid", "sec", "ss"]'), "有表禁 sec/ss 回退");
 });
 
 Promise.all(pending).then(

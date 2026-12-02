@@ -57,6 +57,24 @@ t("预裁用精确重编码，禁止 copy 优先（避免关键帧多出片头�
   assert.ok(src.includes("预裁切失败，回退整片 seek"));
 });
 
+t("明显裁短：优先校准+frameRaw；sec 预裁不标 exportedEdit", () => {
+  const prep = src.slice(
+    src.indexOf("async function prepareVbbEncodeSource"),
+    src.indexOf("function intersectVbbCrops")
+  );
+  assert.ok(prep.includes("预裁切（对齐预览）"), "须先走对齐预裁");
+  assert.ok(prep.includes("vbbSyntheticKeepEdit"), "预裁合成单窗 keep");
+  assert.ok(prep.includes("materializeVbbKeepVideo"), "预裁优先校准导出");
+  assert.ok(prep.includes("预裁切对齐失败，回退秒切"), "对齐失败才秒切");
+  // sec 兜底不得再标 exportedEdit（否则 exact 路径吃进漂过的时钟）
+  const secFallback = prep.slice(prep.indexOf("预裁切对齐失败"));
+  assert.ok(secFallback.includes("materializeVbbTrimClip"), "秒切走 TrimClip");
+  assert.ok(
+    !/materializeVbbTrimClip[\s\S]{0,800}exportedEdit\s*=\s*true/.test(secFallback),
+    "sec 预裁禁 exportedEdit=true"
+  );
+});
+
 t("预裁会话缓存：命中只复用，算法仍是精确重编码", () => {
   assert.ok(src.includes("vbbPrecutClipCache"));
   assert.ok(src.includes("预裁切缓存命中"));

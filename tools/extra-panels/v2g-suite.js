@@ -10590,15 +10590,26 @@
           let endF = raw ? sampleFrames.endF : toFrame(end0);
           if (endF <= startF) endF = startF + 1;
           const dur = Math.max(0.05, end0 - start0);
+          // 与 exportKeepVideo 同序：先 trim 再 setpts（禁 trim 前 setpts）
           const trimVf = useFrame
             ? `trim=start_frame=${startF}:end_frame=${endF},setpts=PTS-STARTPTS,`
             : mode === "sec"
               ? `trim=start=${fmtSec(start0)}:end=${fmtSec(end0)},setpts=PTS-STARTPTS,`
               : "";
-          const head = `setpts=PTS-STARTPTS,${useGrid ? `fps=${keepFps}:round=up,` : ""}`;
+          const head = useGrid ? `fps=${keepFps}:round=up,` : "";
           const args =
             mode === "ss"
-              ? ["-i", inName, "-ss", fmtSec(start0), "-t", fmtSec(dur), "-an", "-vf", `${head}${scalePad}`]
+              ? [
+                  "-i",
+                  inName,
+                  "-ss",
+                  fmtSec(start0),
+                  "-t",
+                  fmtSec(dur),
+                  "-an",
+                  "-vf",
+                  `setpts=PTS-STARTPTS,${head}${scalePad}`,
+                ]
               : ["-i", inName, "-an", "-vf", `${head}${trimVf}${scalePad}`];
           // 全 I 帧：中间段 concat 后不因 B 帧丢首尾
           args.push(
@@ -10643,9 +10654,9 @@
           const start0 = Math.max(0, Number(k.start) || 0);
           const end0 = Math.max(start0 + 0.05, Number(k.end) || 0);
           const out = `keep${i}.mp4`;
-          // 有采样表：frameRaw 优先（与下载快切一致）；无表才 PTS sec
+          // 有采样表：只走 demux 帧号。ctsSec 可能已校准到 Chrome 域，sec/ss 切会偏
           const modes = matTimeline?.ctsSec?.length
-            ? ["frameRaw", "frameGrid", "sec", "ss"]
+            ? ["frameRaw", "frameGrid"]
             : ["sec", "ss", "frameRaw", "frameGrid"];
           const tlApi = window.DevToolsMp4Timeline;
           const toDemux = (f) =>
@@ -11030,35 +11041,74 @@
             opts.onProgress?.(0.06, "对齐失败 · 回退秒切…");
           }
         }
-        // 未走导出时：明显裁短仍预裁成短片，再 GIF
+        // 未走导出时：明显裁短仍预裁成短片，再 GIF。
+        // 优先走与打点相同的校准+frameRaw；sec 预裁仅无表/失败兜底，且不标 exportedEdit
+        // （校准后 keep 秒已不在容器时钟，sec 切再当 exact 会让 GIF≠预览）
         const requestedSpan = span;
         if (!alreadyMaterialized && shouldPrecutVbbWindow(fullDur, startSec, span)) {
+          let precutDone = false;
           try {
-            const mat = await materializeVbbTrimClip(
+            const syn = vbbSyntheticKeepEdit(startSec, span, fpsHint);
+            const fileTl = resolveVbbTimelineForFile(outFile, opts.timeline || null);
+            opts.onProgress?.(0.04, "预裁切（对齐预览）…");
+            const matKeep = await materializeVbbKeepVideo(
               outFile,
-              startSec,
-              span,
+              syn,
               outW,
               outH,
+              fullDur > 0 ? fullDur : startSec + span,
               opts.onProgress,
-              opts.ffmpeg || null
+              opts.ffmpeg || null,
+              fileTl
             );
-            outFile = mat.file;
-            startSec = 0;
-            // 禁止用上报时长撑长编码窗（编码器常略长于半开 keep → GIF 多几帧）
-            const reported = Number(mat.duration) || 0;
-            span = Math.max(
-              VBB_MIN_SPAN,
-              reported > 0.05 ? Math.min(requestedSpan, reported) : requestedSpan
-            );
-            outW = mat.srcW;
-            outH = mat.srcH;
-            segmentSpans = [span];
-            exportedEdit = true;
-            if (!cutNote) cutNote = `裁 ${span.toFixed(1)}s`;
+            if (matKeep.materialized) {
+              outFile = matKeep.file;
+              startSec = 0;
+              span = Math.max(
+                VBB_MIN_SPAN,
+                vbbMaterializedKeepDuration(matKeep.duration, requestedSpan, fullDur)
+              );
+              outW = matKeep.srcW;
+              outH = matKeep.srcH;
+              segmentSpans = Array.isArray(matKeep.segmentSpans)
+                ? matKeep.segmentSpans
+                : [span];
+              alreadyMaterialized = true;
+              exportedEdit = true;
+              if (!cutNote) cutNote = `裁 ${span.toFixed(1)}s`;
+              precutDone = true;
+            }
           } catch (err) {
-            vbbLog(`[vbb] 预裁切失败，回退整片 seek：${err?.message || err}`);
-            opts.onProgress?.(0.08, "预裁切失败 · 回退整片编码…");
+            vbbLog(`[vbb] 预裁切对齐失败，回退秒切：${err?.message || err}`);
+          }
+          if (!precutDone) {
+            try {
+              const mat = await materializeVbbTrimClip(
+                outFile,
+                startSec,
+                span,
+                outW,
+                outH,
+                opts.onProgress,
+                opts.ffmpeg || null
+              );
+              outFile = mat.file;
+              startSec = 0;
+              // 禁止用上报时长撑长编码窗（编码器常略长于半开 keep → GIF 多几帧）
+              const reported = Number(mat.duration) || 0;
+              span = Math.max(
+                VBB_MIN_SPAN,
+                reported > 0.05 ? Math.min(requestedSpan, reported) : requestedSpan
+              );
+              outW = mat.srcW;
+              outH = mat.srcH;
+              segmentSpans = [span];
+              // sec 预裁：勿标 exportedEdit/exact——时钟可能已漂，留给 GIF 正常 trim
+              if (!cutNote) cutNote = `裁 ${span.toFixed(1)}s`;
+            } catch (err) {
+              vbbLog(`[vbb] 预裁切失败，回退整片 seek：${err?.message || err}`);
+              opts.onProgress?.(0.08, "预裁切失败 · 回退整片编码…");
+            }
           }
         }
         if (!segmentSpans.length) segmentSpans = [span];

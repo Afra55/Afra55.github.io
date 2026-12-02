@@ -275,8 +275,19 @@ t("materialize：校准可信 ffmpeg 先，否则 chrome；带回 segmentSpans",
   assert.ok(
     body.includes("frameGrid") &&
       (body.includes('["sec", "ss", "frameRaw", "frameGrid"]') ||
-        body.includes('["frameRaw", "frameGrid", "sec", "ss"]')),
+        body.includes('["frameRaw", "frameGrid"]')),
     "ffmpeg 兜底须含 frameRaw/frameGrid"
+  );
+  // 有采样表时禁止再回退 sec/ss（校准后秒数已不在容器时钟 → GIF≠预览）
+  assert.ok(
+    body.includes('? ["frameRaw", "frameGrid"]') ||
+      body.includes("? [\"frameRaw\", \"frameGrid\"]"),
+    "有表 concat 只允许 frameRaw/frameGrid"
+  );
+  assert.ok(
+    !/ctsSec\?\.length\s*\n\s*\?\s*\["frameRaw", "frameGrid", "sec", "ss"\]/.test(body) &&
+      !body.includes('["frameRaw", "frameGrid", "sec", "ss"]'),
+    "有表禁 sec/ss 回退"
   );
   assert.ok(body.includes("mid-check-fail") || body.includes("校准显示时钟"), "GIF 校准可重试");
   assert.ok(!/setsar=1,fps=\$\{keepFps\}/.test(body), "scalePad 勿再叠 fps=");
