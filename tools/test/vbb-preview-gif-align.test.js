@@ -133,7 +133,14 @@ t("exportKeepVideo：一次精切；接 MP4 时间轴；勿 -r cfr；禁止两�
   );
   assert.ok(exp.includes("tryOnePass") || exp.includes("onepass"), "须一次精切");
   assert.ok(exp.includes("probeMp4VideoTimeline") || exp.includes("preferSampleFrames"), "须接 MP4 时间轴");
-  assert.ok(exp.includes("displayFrameAtSec"), "须用 Chrome 显示帧映射");
+  const bounds = vtrim.slice(
+    vtrim.indexOf("function resolveKeepExportBounds"),
+    vtrim.indexOf("async function exportKeepVideo")
+  );
+  assert.ok(
+    exp.includes("displayFrameAtSec") || bounds.includes("displayFrameAtSec"),
+    "须用 Chrome 显示帧映射"
+  );
   assert.ok(!/"-r"[\s\S]{0,40}String\(keepFps\)/.test(exp), "切片勿 -r keepFps（强制 CFR 丢段首）");
   assert.ok(exp.includes("passthrough") || exp.includes("vfr"), "保段首帧");
   assert.ok(!/bias\s*=\s*1\s*\/\s*30/.test(exp));

@@ -278,6 +278,25 @@ t("CFR：半开片尾与旧 0.5/fps 公式逐值一致", () => {
   assert.ok(Math.abs(api.sampleSpanSec(tl, 299) - 1 / 30) < 1e-12);
 });
 
+t("低平均 fps：短于 2.5/平均fps 的音轨尾巴仍收到末帧本地时长", () => {
+  const tl = lowAvgVfr();
+  const n = tl.ctsSec.length;
+  const last = tl.ctsSec[n - 1];
+  const dur = last + 0.3;
+  const ce = H.contentExclusiveEndSec(tl, dur, api);
+  assert.ok(ce < dur - 0.1, `300ms 尾巴应被收掉：ce=${ce} dur=${dur} fps=${tl.fps}`);
+  assert.ok(ce <= last + 1 / 30 + 1e-6, `应收到末帧本地时长：${ce}`);
+  assert.strictEqual(api.sampleRangeForKeep(tl, 0, ce).endF, n);
+  const snapped = H.snapExclusiveEndSec(tl, dur, dur, api);
+  assert.ok(Math.abs(snapped - ce) < 1e-9, `吸附应跟 contentEnd：${snapped} vs ${ce}`);
+  const tight = vtrim.slice(vtrim.indexOf("function tightenTrimToContentTimeline"), vtrim.indexOf("function rematchHandlesAfterCalibrate"));
+  assert.ok(tight.includes("sampleSpanSec"));
+  assert.ok(!tight.includes("0.5 / fps"), tight);
+  const apply = vtrim.slice(vtrim.indexOf("function applySourceFps"), vtrim.indexOf("function snapToFrameGrid"));
+  assert.ok(apply.includes("encodeParkSecForEdge(\"end\")") || apply.includes('encodeParkSecForEdge("end")'));
+  assert.ok(apply.includes("sourceTimeline?.ctsSec"), "有表时停帧不能只用 endSec-1/fps");
+});
+
 t("末帧停帧点不越过片尾（低平均 fps 不能按 1/平均fps 估末帧）", () => {
   const tl = lowAvgVfr();
   const n = tl.ctsSec.length;

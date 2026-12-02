@@ -816,14 +816,14 @@
         for (const c of cuts) {
           const cutStart = Math.max(trimStart, Number(c.start) || 0);
           const cutEnd = Math.min(trimEnd, Number(c.end) || 0);
-          // 闭区间删：上一段止于 cut.start，下一段从 cut.end+1 帧起
-          const keepEnd = Math.max(cursor + 0.05, cutStart);
+          // 闭区间删：上一段止于 cut.start。勿把 end 抬到 cursor+0.05，否则短于 50ms 的接点会伸进红段。
+          const keepEnd = cutStart;
           const resumeAt = Math.min(trimEnd, cutEnd + endKeep);
-          if (keepEnd > cursor + 0.02) keeps.push({ start: cursor, end: keepEnd });
+          if (keepEnd > cursor + 1e-4) keeps.push({ start: cursor, end: keepEnd });
           cursor = Math.max(cursor, resumeAt);
         }
-        if (trimEnd > cursor + 0.02) keeps.push({ start: cursor, end: trimEnd });
-        if (!keeps.length) keeps.push({ start: trimStart, end: trimEnd });
+        if (trimEnd > cursor + 1e-4) keeps.push({ start: cursor, end: trimEnd });
+        if (!keeps.length && !cuts.length) keeps.push({ start: trimStart, end: trimEnd });
         return keeps;
       }
 
@@ -951,14 +951,15 @@
         );
       }
 
-      function vbbEditBadge(edit, duration, srcW, srcH) {
+      function vbbEditBadge(edit, duration, srcW, srcH, file, timeline) {
         if (!vbbEditIsDirty(edit, duration, srcW, srcH)) return "";
         const bits = [];
         const d = Math.max(0, Number(duration) || 0);
         const fullTrim =
           Math.abs(Number(edit.trimStart) || 0) < 0.05 &&
           Math.abs((Number(edit.trimEnd) || 0) - d) < 0.05;
-        const keeps = vbbKeepRangesFromEdit(edit, d);
+        // 与外预览 / GIF 同一套 keep。不带表时删中间接点按 1/fps，标签秒数会和成片差一截。
+        const keeps = vbbKeepRangesForEncode(edit, d, timeline || null, file || null);
         const keepSpan = keeps.reduce((s, k) => s + Math.max(0, k.end - k.start), 0);
         const cuts = vbbNormalizeCutouts(edit.cutouts, edit.trimStart, edit.trimEnd);
         if (!fullTrim || cuts.length) {
@@ -1207,9 +1208,11 @@
                 ? Number(edit.srcFps)
                 : 24;
         const keepSpan = vbbKeepSpanSec(keeps);
-        let segmentSpans = keeps.map((k) =>
-          Math.max(0.05, (Number(k.end) || 0) - (Number(k.start) || 0))
-        );
+        let segmentSpans = keeps.map((k) => {
+          const span = Math.max(0, (Number(k.end) || 0) - (Number(k.start) || 0));
+          // 单帧接点可以短于 50ms。抬到 0.05 会让上报时长 > 预览 keep。
+          return span > 1e-4 ? span : 0.05;
+        });
         if (!keeps.length) {
           cleanupMatVideo();
           return { file, duration, srcW, srcH, materialized: false, segmentSpans: [] };
@@ -1416,7 +1419,9 @@
           onProgress?.(0.08 + (i / keeps.length) * 0.5, `应用删中间 ${i + 1}/${keeps.length}`);
           const k = keeps[i];
           const start0 = Math.max(0, Number(k.start) || 0);
-          const end0 = Math.max(start0 + 0.05, Number(k.end) || 0);
+          const endKeep = Math.max(start0, Number(k.end) || 0);
+          // 有采样表时 frameGrid 的 toFrame(end) 会跟着被抬高的 end 多切一帧；0.05 只留给无表 sec 切
+          const end0 = matTimeline?.ctsSec?.length ? endKeep : Math.max(start0 + 0.05, endKeep);
           const out = `keep${i}.mp4`;
           // 有采样表：只走 demux 帧号。ctsSec 可能已校准到 Chrome 域，sec/ss 切会偏
           const modes = matTimeline?.ctsSec?.length
@@ -1722,6 +1727,7 @@
           }
           const fileTl = resolveVbbTimelineForFile(file, opts.timeline || null);
           const keeps = vbbKeepRangesForEncode(edit, duration, fileTl, file);
+          if (!keeps.length) throw new Error("没有可保留的片段");
           const keepSpan = vbbKeepSpanSec(keeps);
           const cuts = vbbNormalizeCutouts(edit.cutouts, edit.trimStart, edit.trimEnd);
           opts.onProgress?.(0.04, keeps.length > 1 ? "先导出编辑片（删中间）…" : "先导出编辑片…");
@@ -1952,7 +1958,7 @@
         if (!item) return;
         const edit = ensureVbbItemEdit(item);
         clampVbbEdit(edit, item.duration, item.srcW, item.srcH);
-        const badge = vbbEditBadge(edit, item.duration, item.srcW, item.srcH);
+        const badge = vbbEditBadge(edit, item.duration, item.srcW, item.srcH, item.file, item.timeline);
         const name = item.file?.name || "视频";
         const dirty = Boolean(badge);
         if (vbbFileEdit) vbbFileEdit.classList.toggle("is-edited", dirty);
@@ -2378,7 +2384,15 @@
           item.timeline || null,
           item.file || null
         );
-        if (!keeps.length) return;
+        if (!keeps.length) {
+          // 删空：停住。当成「没有约束」会把红柄已删的画面播出去
+          if (!vbbVideo.paused) {
+            try {
+              vbbVideo.pause();
+            } catch (_) {}
+          }
+          return;
+        }
         if (vbbVideo.paused && vbbVideo.ended && !vbbLoopFromFileEnd) {
           // 播完自停：pause 事件还没到，交给 pause 监听回绕。
           // 否则是暂停时拖到末尾（不派 pause，ended 事件也时有时无）：往下按暂停态停 keep 末帧，绝不续播
@@ -2556,14 +2570,21 @@
         let onLastKept = remain <= step * 1.05;
         if (!onLastKept && item.timeline?.ctsSec?.length) {
           const api = window.DevToolsMp4Timeline;
-          const fr = api?.sampleRangeForKeep?.(
-            item.timeline,
-            Number(item.edit?.start) || 0,
-            Number(item.edit?.end) || end
-          );
-          if (fr && typeof api.sampleIndexAtSec === "function") {
+          const lastKeep = keeps[keeps.length - 1];
+          // edit 没有 start/end 字段（是 trimStart/trimEnd）。用末段 keep 的 endF，
+          // 不要 sampleRange(0, …) 把片头裁掉的帧算进「末帧」。
+          let endF = Number(lastKeep?.endF);
+          if (!Number.isFinite(endF) && typeof api?.sampleRangeForKeep === "function") {
+            const fr = api.sampleRangeForKeep(
+              item.timeline,
+              Number(lastKeep?.start) || 0,
+              Number(lastKeep?.end) || end
+            );
+            endF = Number(fr?.endF);
+          }
+          if (Number.isFinite(endF) && typeof api?.sampleIndexAtSec === "function") {
             const idx = api.sampleIndexAtSec(item.timeline, mt);
-            onLastKept = idx >= Math.round(Number(fr.endF) || 0) - 1;
+            onLastKept = idx >= Math.round(endF) - 1;
           }
         }
         if (!onLastKept || remain < 0) return;
@@ -3059,7 +3080,14 @@
           name.textContent = `${idx + 1}. ${item.file.name}`;
           const meta = document.createElement("span");
           meta.className = "vbb-batch-row-meta";
-          const badge = vbbEditBadge(item.edit, item.duration, item.srcW, item.srcH);
+          const badge = vbbEditBadge(
+            item.edit,
+            item.duration,
+            item.srcW,
+            item.srcH,
+            item.file,
+            item.timeline
+          );
           const markCount =
             idx === vbbEditBatchIdx ? completeVbbMarks().length : completeMarksList(item.marks).length;
           const markBadge = markCount > 0 ? `${markCount} 段打点` : "";

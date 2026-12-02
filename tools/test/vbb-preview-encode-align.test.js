@@ -13,11 +13,38 @@ const vbb = fs.readFileSync(
   path.join(__dirname, "..", "extra-panels", "v2g-suite-src", "40-vbb.js"),
   "utf8"
 );
+const mp4Src = fs.readFileSync(path.join(__dirname, "..", "lib", "mp4-timeline.js"), "utf8");
 
 let n = 0;
 function t(name, fn) {
   fn();
   n += 1;
+}
+
+function loadMp4Api() {
+  const sandbox = { window: {}, console };
+  vm.runInNewContext(mp4Src, sandbox);
+  const api = sandbox.window.DevToolsMp4Timeline;
+  assert.ok(api && typeof api.sampleRangeForKeep === "function");
+  return api;
+}
+
+function loadBounds(mp4Api) {
+  const fn = vtrim.match(/function resolveKeepExportBounds\(k, timeline, keepFps\) \{[\s\S]*?\n  \}/);
+  const displayFrame = vtrim.match(/function displayFrameAtSec\(sec, fps\) \{[\s\S]*?\n  \}/);
+  assert.ok(fn && displayFrame, "须能抽出 resolveKeepExportBounds");
+  const box = { window: { DevToolsMp4Timeline: mp4Api || null } };
+  vm.runInNewContext(
+    `
+    const DEFAULT_FRAME_FPS = 30;
+    const window = this.window;
+    ${displayFrame[0]}
+    ${fn[0]}
+    this.resolveKeepExportBounds = resolveKeepExportBounds;
+    `,
+    box
+  );
+  return box;
 }
 
 function loadKeepFns(mp4Api) {
@@ -439,6 +466,27 @@ t("已校准表：编辑器克隆后不再平移 cts", () => {
   trusted.ctsSec[1] = before;
 });
 
+t("未贴采样须吸到最近 CTS，禁止毫秒取整留下 3.008 缝", () => {
+  const { alignTrimSecToSamples } = loadTimelineHelpers();
+  const cts = Float64Array.from({ length: 120 }, (_, i) => i / 30);
+  const tl = { fps: 30, ctsSec: cts };
+  const sampleIndexAtSec = (timeline, sec) => {
+    const arr = timeline.ctsSec;
+    const t = Math.max(0, Number(sec) || 0);
+    let ans = 0;
+    for (let i = 0; i < arr.length; i++) {
+      if (arr[i] <= t + 1e-9) ans = i;
+      else break;
+    }
+    return ans;
+  };
+  // 浏览器 currentTime 常停在采样缝上（diag 删段 3.008）；毫秒取整仍是 3.008
+  assert.strictEqual(alignTrimSecToSamples(3.008, tl, sampleIndexAtSec), 3);
+  assert.strictEqual(alignTrimSecToSamples(3.02, tl, sampleIndexAtSec), 3.033333333333333);
+  assert.ok(vtrim.includes("snapToEncodeClock(t)"), "添加删除段须吸采样");
+  assert.ok(vtrim.includes("snapToEncodeClock(Number(c.start)"), "完成提交红柄须再吸");
+});
+
 t("采样点保留全精度：毫秒取整会让删中间接点退回上一帧", () => {
   const { alignTrimSecToSamples, keepRangesForEncode } = {
     ...loadTimelineHelpers(),
@@ -534,6 +582,55 @@ t("中间段红柄闭区间 + 黄柄半开：三联 keep 接点同公式", () =>
     assert.strictEqual(outer[i].startF, editor[i].startF);
     assert.strictEqual(gif[i].endF, editor[i].endF);
   }
+});
+
+t("红柄闭区间删到末采样：下一段不得再留这一帧；删空不退回全片", () => {
+  const api = loadMp4Api();
+  const { keepRangesForEncode } = loadKeepFns(api);
+  const n = 90;
+  const cts = Float64Array.from({ length: n }, (_, i) => i / 30);
+  const tl = { fps: 30, ctsSec: cts, mediaCtsSec: Float64Array.from(cts) };
+  const last = cts[n - 1];
+  const hi = last + 1 / 30;
+  const tail = keepRangesForEncode(
+    { trimStart: 0, trimEnd: hi, srcFps: 30, cutouts: [{ start: 1, end: last }] },
+    hi + 1,
+    tl
+  );
+  assert.strictEqual(tail.length, 1, `删到末帧后不应再开一段：${tail.length}`);
+  assert.ok(tail[0].endF <= n - 1, `末帧被删仍进 keep endF=${tail[0].endF}`);
+  const prev = keepRangesForEncode(
+    { trimStart: 0, trimEnd: hi, srcFps: 30, cutouts: [{ start: 1, end: cts[n - 2] }] },
+    hi + 1,
+    tl
+  );
+  assert.strictEqual(prev.length, 2);
+  assert.ok(Math.abs(prev[1].start - last) < 1e-9, `倒数第二帧之后应留下末帧：${prev[1].start}`);
+  assert.strictEqual(prev[1].endF, n);
+  const wiped = keepRangesForEncode(
+    { trimStart: 0, trimEnd: hi, srcFps: 30, cutouts: [{ start: 0, end: hi }] },
+    hi + 1,
+    tl
+  );
+  assert.strictEqual(wiped.length, 0, "整窗删空不得退回全片");
+});
+
+t("短于 50ms 的 keep：导出帧号不因 0.05 地板多切，时长=CTS 跨度", () => {
+  const api = loadMp4Api();
+  const { resolveKeepExportBounds } = loadBounds(api);
+  const cts = Float64Array.from({ length: 60 }, (_, i) => i / 30);
+  const tl = { fps: 30, ctsSec: cts, mediaCtsSec: Float64Array.from(cts) };
+  const b = resolveKeepExportBounds({ start: cts[30], end: cts[31] }, tl, 30);
+  assert.strictEqual(b.startF, 30);
+  assert.strictEqual(b.endF, 31, `endF=${b.endF}（抬到 +50ms 会多切一帧）`);
+  assert.ok(Math.abs(b.dur - 1 / 30) < 1e-6, `dur=${b.dur}`);
+  const expStart = vtrim.indexOf("async function exportKeepVideo");
+  const exp = vtrim.slice(expStart, vtrim.indexOf("window.DevToolsVtrimEditor =", expStart));
+  assert.ok(exp.includes("resolveKeepExportBounds"));
+  assert.ok(!exp.includes("start + 0.05"), "导出路径不得再把 end 抬到 start+0.05");
+  const matStart = vbb.indexOf("const parts = [];");
+  const mat = vbb.slice(matStart, vbb.indexOf("let ok = false", matStart));
+  assert.ok(mat.includes("matTimeline?.ctsSec?.length ? endKeep"), mat);
 });
 
 t("批量漏传 file 不得借用当前预览条；诊断 JSON 不写采样表", () => {

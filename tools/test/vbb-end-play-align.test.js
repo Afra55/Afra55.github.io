@@ -53,6 +53,57 @@ t("末帧播完再回绕；暂停停在帧内而不是裸 CTS", () => {
   assert.ok(park != null && park > lastStart + ek * 0.15 && park < 5 - 1e-4);
 });
 
+t("有帧号时按 startF/endF 判窗：裸秒窗含已删帧也要跳走", () => {
+  const p = vtrim.match(/function previewSeekForKeepRanges\(keeps, t, opts\) \{[\s\S]*?\n  \}/);
+  assert.ok(p);
+  const cts = Float64Array.from({ length: 120 }, (_, i) => i / 30);
+  const box = {
+    window: {
+      DevToolsMp4Timeline: {
+        sampleIndexAtSec(tl, sec) {
+          const arr = tl.ctsSec;
+          const t = Math.max(0, Number(sec) || 0);
+          let ans = 0;
+          for (let i = 0; i < arr.length; i++) {
+            if (arr[i] <= t + 1e-9) ans = i;
+            else break;
+          }
+          return ans;
+        },
+        sampleSpanSec() {
+          return 1 / 30;
+        },
+        frameSeekSec(tl, idx) {
+          const k = Math.max(0, Math.round(Number(idx) || 0));
+          return Number(tl.ctsSec[k]) + (1 / 30) * 0.25;
+        },
+      },
+    },
+  };
+  vm.runInNewContext(
+    `
+    function resolveEndKeepSec() { return 1 / 30; }
+    ${p[0]}
+    this.fn = previewSeekForKeepRanges;
+    `,
+    box
+  );
+  // cut.start=3.008：时间窗仍含 FRAME90(CTS=3.0)，但 endF=90 已排除 → 须跳下一段
+  const keeps = [
+    { start: 0.667, end: 3.008, startF: 20, endF: 90 },
+    { start: 4.267, end: 6.967, startF: 128, endF: 209 },
+  ];
+  const tl = { ctsSec: cts, fps: 30 };
+  const jump = box.fn(keeps, 3.0, { paused: false, endKeepSec: 1 / 30, timeline: tl });
+  assert.ok(jump != null, "删段首帧须跳走");
+  assert.ok(Math.abs(jump - (4.267 + 0.25 / 30)) < 1e-6 || Math.abs(jump - (cts[128] + 0.25 / 30)) < 1e-6, `jump=${jump}`);
+  assert.strictEqual(
+    box.fn(keeps, 2.9667, { paused: false, endKeepSec: 1 / 30, timeline: tl }),
+    null,
+    "末保留帧仍在窗内"
+  );
+});
+
 t("有采样表时片头停进 startF 帧内，不把已在帧后段的手柄再推进下一帧", () => {
   const p = vtrim.match(/function previewSeekForKeepRanges\(keeps, t, opts\) \{[\s\S]*?\n  \}/);
   assert.ok(p);

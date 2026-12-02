@@ -100,9 +100,17 @@
     const idx = sampleIndexAtSec(timeline, t);
     const n = arr.length;
     const cts = Number(arr[Math.max(0, Math.min(n - 1, idx))]);
+    // 已在采样 CTS 上（≤0.5ms）：保留全精度，勿毫秒取整把 sampleIndexAtSec 退上一帧
     if (Number.isFinite(cts) && Math.abs(cts - t) <= 0.0005) return cts;
     const nxt = idx + 1 < n ? Number(arr[idx + 1]) : NaN;
     if (Number.isFinite(nxt) && Math.abs(nxt - t) <= 0.0005) return nxt;
+    // 未贴采样：吸到更近的一枚。毫秒取整会留下 3.008 这类「时间窗仍含、帧号已删」的缝，
+    // 预览按秒还会画出 GIF 里没有的删段首帧。
+    if (Number.isFinite(cts) && Number.isFinite(nxt)) {
+      return Math.abs(nxt - t) < Math.abs(cts - t) ? nxt : cts;
+    }
+    if (Number.isFinite(cts)) return cts;
+    if (Number.isFinite(nxt)) return nxt;
     return Math.round(t * 1000) / 1000;
   }
 
@@ -123,8 +131,11 @@
     const span = typeof api?.sampleSpanSec === "function" ? api.sampleSpanSec(timeline, n - 1) : 1 / fps;
     const tight = last + Math.max(span, 1e-4);
     if (!(dur > 0)) return Math.max(0, tight);
-    // duration 只比末采样多 ≤2.5 帧：视为无空尾，保留容器时长
-    if (dur <= last + 2.5 / fps + 1e-6) return dur;
+    // 空尾容差按末帧本地时长，不用 2.5/平均fps。
+    // 录屏平均 fps 可低到 ~6，2.5/平均fps≈0.4s，几百毫秒音轨尾巴会被当成「无空尾」留下，
+    // 预览把末帧播满这段，GIF 只按采样跨度，片尾对不齐。
+    const tailSlop = 2.5 * Math.max(span, 1e-4);
+    if (dur <= last + tailSlop + 1e-6) return dur;
     return Math.min(dur, tight);
   }
 
@@ -143,13 +154,16 @@
       return Math.min(raw, dur > 0 ? dur : raw);
     }
     const fps = Math.max(5, Number(timeline.fps) || DEFAULT_FRAME_FPS);
+    const span =
+      typeof api?.sampleSpanSec === "function" ? api.sampleSpanSec(timeline, n - 1) : 1 / fps;
     // ≡ sampleRangeForKeep 的 endF：吸附与成片切点同一公式
     const endF = Math.min(n, api.exclusiveEndIndexAtSec(timeline, raw));
     if (endF >= n) return contentEnd;
     const t = Number(arr[endF]);
     if (!Number.isFinite(t)) return contentEnd;
-    // 空尾巴上的 duration：收到片源轨末，勿吸成 last inclusive CTS
-    if (dur > 0 && raw >= dur - 1e-3 && contentEnd < dur - 1.5 / fps) return contentEnd;
+    // 空尾巴上的 duration：收到片源轨末，勿吸成 last inclusive CTS。
+    // 间隙用末帧本地时长，不用 1.5/平均fps（低平均 fps 会把短音轨尾留在柄上）。
+    if (dur > 0 && raw >= dur - 1e-3 && contentEnd < dur - 1.5 * Math.max(span, 1e-4)) return contentEnd;
     return Math.min(dur > 0 ? dur : t, Math.max(0, t));
   }
 
@@ -927,8 +941,17 @@
         return;
       }
       const want = Math.max(MIN_CUTOUT, Math.min(2.4, (endSec - startSec) * 0.12, remain));
-      const a = t;
-      const b = Math.min(endSec, a + want);
+      // 红柄闭区间必须落在采样 CTS 上。裸 currentTime（如 3.008）会让时间窗仍含、帧号已删，
+      // 预览接点闪出 GIF 没有的删段首帧。
+      let a = snapToEncodeClock(t);
+      let b = snapToEncodeClock(Math.min(endSec, a + want));
+      if (b < a + MIN_CUTOUT) {
+        b = snapToEncodeClock(Math.min(endSec, a + MIN_CUTOUT));
+      }
+      if (b < a + MIN_CUTOUT - 1e-6) {
+        toast("请把进度拖到要删除的起点（后面至少留 0.2s）");
+        return;
+      }
       cutouts = normalizeCutoutsList([...cutouts, { start: a, end: b }], startSec, endSec);
       selectedCutout = Math.max(
         0,
@@ -1655,9 +1678,16 @@
       if (!(n >= 5)) return false;
       sourceFps = n;
       frameSnapSec = frameSnapSecFromFps(n);
-      // fps 从默认 30 探成 24 时，重算片尾停帧，避免 endPark 仍按 1/30
+      // fps 从默认 30 探成 24 时，重算片尾停帧。
+      // 有采样表必须钉成片末帧 CTS：endSec-1/平均fps 在录屏 VFR 上会落到末帧之前好几帧，
+      // 播放「是否已到片尾」和停帧身份都跟 GIF 末帧错开。
       if (Number.isFinite(endSec) && endSec > 0) {
-        endParkAtSec = Math.max(0, endSec - 1 / n);
+        if (sourceTimeline?.ctsSec?.length) {
+          const parked = encodeParkSecForEdge("end");
+          if (Number.isFinite(parked)) endParkAtSec = parked;
+        } else {
+          endParkAtSec = Math.max(0, endSec - 1 / n);
+        }
       }
       return true;
     }
@@ -1699,10 +1729,15 @@
     /** 片源轨到位后：去掉容器空尾巴，避免片尾−一次跳数秒 */
     function tightenTrimToContentTimeline() {
       if (!sourceTimeline?.ctsSec?.length) return false;
+      const api = window.DevToolsMp4Timeline;
+      const n = sourceTimeline.ctsSec.length;
       const fps = Math.max(5, Number(sourceTimeline.fps) || sourceFps || DEFAULT_FRAME_FPS);
-      const ce = contentExclusiveEndSec(sourceTimeline, duration, window.DevToolsMp4Timeline);
+      const span =
+        typeof api?.sampleSpanSec === "function" ? api.sampleSpanSec(sourceTimeline, n - 1) : 1 / fps;
+      const ce = contentExclusiveEndSec(sourceTimeline, duration, api);
       let changed = false;
-      if (endSec > ce + 0.5 / fps) {
+      // 半帧容差用末帧本地时长，不用 0.5/平均fps（否则短音轨尾收不掉）
+      if (endSec > ce + 0.5 * Math.max(span, 1e-4)) {
         endSec = Math.max(startSec + MIN_SPAN, ce);
         changed = true;
       }
@@ -2027,8 +2062,9 @@
     function setEnd(t, { preview = true, immediateSeek = false } = {}) {
       const prev = endSec;
       endSec = clamp(t, startSec + MIN_SPAN, duration);
-      // 拖拽中尚未停帧：先跟理论 park，抬手 seekEndPreviewExact 再钉 shown
-      if (!(immediateSeek || !drag)) endParkAtSec = endKeepSec();
+      // 拖拽中停在成片末帧 CTS。endKeepSec()=end-1/平均fps 在 VFR 上会先画出末帧前面的画面。
+      const endPark = encodeParkSecForEdge("end");
+      if (!(immediateSeek || !drag)) endParkAtSec = endPark;
       activeHandle = "end";
       syncActiveHandleUi();
       clipCutoutsToWindow();
@@ -2041,7 +2077,7 @@
       if (preview) {
         // 拖拽中节流跟手；按钮/抬手用精确回拉，避免片尾预览多出几帧
         if (immediateSeek || !drag) void seekEndPreviewExact();
-        else previewSeek(seekSecForTime(sourceTimeline, endKeepSec(), sourceFps), { throttle: true });
+        else previewSeek(seekSecForTime(sourceTimeline, endPark, sourceFps), { throttle: true });
       }
       paintTimeline();
       updateLabels();
@@ -2053,7 +2089,7 @@
       nextStart = clamp(nextStart, 0, duration - span);
       startSec = nextStart;
       endSec = nextStart + span;
-      endParkAtSec = endKeepSec();
+      endParkAtSec = encodeParkSecForEdge("end");
       previewSeek(seekSecForTime(sourceTimeline, startSec, sourceFps), { throttle: Boolean(drag) });
       paintTimeline();
       updateLabels();
@@ -2117,7 +2153,7 @@
           clamp(snapTrimHandle(endSec, "end"), startSec + MIN_SPAN, duration)
         );
         if (endSec - startSec < MIN_SPAN) endSec = Math.min(duration, startSec + MIN_SPAN);
-        endParkAtSec = endKeepSec();
+        endParkAtSec = encodeParkSecForEdge("end");
         clipCutoutsToWindow();
         await seekPlayheadExact(encodeParkSecForEdge("start"));
         paintTimeline();
@@ -2375,6 +2411,15 @@
 
     function clipPlayWindow(mediaTime) {
       if (closed || !duration || playWindowLooping || drag) return false;
+      // 红段把窗口删空：停住，不要当成「没有约束」把已删画面播出去
+      if (!keepRangesLocal().length) {
+        if (!video.paused) {
+          try {
+            video.pause();
+          } catch (_) {}
+        }
+        return true;
+      }
       // 暂停态一律不动，只有 pause 监听里「播到文件尾自停」那一次放行。
       // 停帧 / 片尾+ 到末帧也会 paused+ended（或 clock≥上界）：据此回绕 = 用户没点播放却从头播
       if (video.paused && !loopFromFileEnd) return false;
@@ -2472,6 +2517,13 @@
 
     async function togglePlay() {
       if (!video.src) return;
+      if (!keepRangesLocal().length) {
+        try {
+          video.pause();
+        } catch (_) {}
+        toast("没有可保留的片段");
+        return;
+      }
       if (boundaryHold) {
         // 段末停帧中按钮仍是「暂停」：这一下就是暂停
         cancelBoundaryHold();
@@ -2517,9 +2569,10 @@
         trimEnd: quantizeTrimSec(endSec),
         // 只写入探测到的真实 fps；未探测勿填默认 30（否则导出会误判走帧号切）
         ...(sourceFps >= 5 ? { srcFps: sourceFps } : {}),
+        // 红柄闭区间：提交前再吸到采样 CTS（添加删除段曾用裸 currentTime）
         cutouts: cuts.map((c) => ({
-          start: quantizeTrimSec(c.start),
-          end: quantizeTrimSec(c.end),
+          start: snapToEncodeClock(Number(c.start) || 0),
+          end: snapToEncodeClock(Number(c.end) || 0),
         })),
         cropOn: enabled && !full,
         crop: {
@@ -2931,7 +2984,7 @@
         clipCutoutsToWindow();
         await seekStartPreviewExact();
       } else {
-        endParkAtSec = endKeepSec();
+        endParkAtSec = encodeParkSecForEdge("end");
         if (gen !== nudgeSnapGen || closed) return;
         clipCutoutsToWindow();
         await seekEndPreviewExact();
@@ -3446,10 +3499,19 @@
     };
     const nextStartAfterCutEnd = (ce) => {
       if (hasTl && mp4Api?.sampleIndexAtSec) {
+        const ctsArr = timeline.ctsSec;
+        const n = ctsArr.length;
+        const cts0 = Number(ctsArr[0]);
+        // 切点还在第一枚采样之前：这一帧没被闭区间删到
+        if (Number.isFinite(cts0) && ce < cts0 - 1e-9) return cts0;
         const lastDel = mp4Api.sampleIndexAtSec(timeline, ce);
-        const next = Math.min(timeline.ctsSec.length - 1, lastDel + 1);
-        const t = Number(timeline.ctsSec[next]);
-        if (Number.isFinite(t) && t > ce - 1e-6) return t;
+        const nextIdx = lastDel + 1;
+        // 必须是 lastDel+1。夹回 n-1 会在「删到末采样」时把刚删掉的那一帧再放进下一段。
+        if (nextIdx < n) {
+          const t = Number(ctsArr[nextIdx]);
+          if (Number.isFinite(t) && t > ce + 1e-9) return t;
+        }
+        return Number.POSITIVE_INFINITY;
       }
       return ce + step;
     };
@@ -3480,6 +3542,8 @@
       });
     }
     if (!keeps.length) {
+      // 红段把窗口删空时退回整段：红柄显示已删，预览/GIF 仍是全片。
+      if (cuts.length) return [];
       const fr = rangeOf(lo, hi) || {};
       keeps.push({
         start: lo,
@@ -3543,16 +3607,40 @@
       const into = Math.min(frame * 0.45, Math.max(frame * 0.25, 0.0005));
       return Math.max(0, start || 0) + into;
     };
-    // 播放与暂停都留到半开上界；末帧 CTS（end-endKeep）仍在窗内，不要在那里回绕
-    for (let i = 0; i < keeps.length; i++) {
-      const k = keeps[i];
-      const endLimit = k.end - endEps;
-      if (time >= k.start - startEps && time < endLimit) return null;
-    }
-    if (time < first.start - startEps) return headSeek(first);
-    for (let i = 0; i < keeps.length; i++) {
-      const nxt = keeps[i + 1];
-      if (nxt && time < nxt.start) return headSeek(nxt);
+    // 有 startF/endF：按帧号判窗（≡ GIF）。裸秒窗在 cut.start=3.008、帧 CTS=3.0 时
+    // 仍会把已删的第 endF 帧当成「在 keep 里」，接点闪一帧成片没有的画面。
+    const hasFrames = keeps.every(
+      (k) => Number.isFinite(Number(k?.startF)) && Number.isFinite(Number(k?.endF))
+    );
+    if (hasFrames && tl?.ctsSec?.length && typeof mp4?.sampleIndexAtSec === "function") {
+      const k0 = mp4.sampleIndexAtSec(tl, time);
+      const bias =
+        typeof mp4.sampleSpanSec === "function" ? 0.25 * mp4.sampleSpanSec(tl, k0) : 0;
+      const idx = mp4.sampleIndexAtSec(tl, time + bias);
+      for (let i = 0; i < keeps.length; i++) {
+        const sF = Math.round(Number(keeps[i].startF));
+        const eF = Math.round(Number(keeps[i].endF));
+        if (idx >= sF && idx < eF) return null;
+      }
+      if (idx < Math.round(Number(first.startF))) return headSeek(first);
+      for (let i = 0; i < keeps.length; i++) {
+        const eF = Math.round(Number(keeps[i].endF));
+        const nxt = keeps[i + 1];
+        if (nxt && idx >= eF && idx < Math.round(Number(nxt.startF))) return headSeek(nxt);
+      }
+      // 落到末段之后：走下面暂停停帧 / 回绕
+    } else {
+      // 无帧号回退：按秒半开窗
+      for (let i = 0; i < keeps.length; i++) {
+        const k = keeps[i];
+        const endLimit = k.end - endEps;
+        if (time >= k.start - startEps && time < endLimit) return null;
+      }
+      if (time < first.start - startEps) return headSeek(first);
+      for (let i = 0; i < keeps.length; i++) {
+        const nxt = keeps[i + 1];
+        if (nxt && time < nxt.start) return headSeek(nxt);
+      }
     }
     // 暂停停在末帧（endF-1）帧内。end-1/fps 近似常落到上一帧，片尾预览会把前一帧再画一次。
     if (paused) {
@@ -3862,7 +3950,9 @@
             );
           }
         }
-        const spanSec = Math.max(0.05, (outTs - segStartTs) / 1e6);
+        // 真实网格时长。短于 50ms 的段（单帧 / 接点）不要抬到 0.05，否则 GIF 窗比预览长。
+        const rawSpan = Math.max(0, (outTs - segStartTs) / 1e6);
+        const spanSec = rawSpan > 1e-4 ? rawSpan : 0.05;
         segmentSpans.push(spanSec);
         sliceLog.push({
           i: ki,
@@ -3997,6 +4087,74 @@
   }
 
   /**
+   * 一段 keep → ffmpeg trim 边界。
+   * 帧号来自半开窗（sampleRangeForKeep），禁止先把 end 抬到 start+0.05：
+   * 短于 50ms 的接点（约 1 帧 @30fps）会被多切一帧，预览不含、GIF 含。
+   * 有采样表时时长 = 媒体 CTS 跨度，不用 0.05 地板把单帧段报长。
+   */
+  function resolveKeepExportBounds(k, timeline, keepFps) {
+    const fps = Math.max(1, Number(keepFps) || DEFAULT_FRAME_FPS);
+    const preferSampleFrames = Boolean(timeline?.ctsSec && timeline.ctsSec.length);
+    let start = Math.max(0, Number(k?.start) || 0);
+    let end = Math.max(start, Number(k?.end) || 0);
+    if (!(end > start)) end = start + 1e-4;
+    let startF = Number.isFinite(Number(k?.startF))
+      ? Math.round(Number(k.startF))
+      : displayFrameAtSec(start, fps);
+    let endF = Number.isFinite(Number(k?.endF))
+      ? Math.round(Number(k.endF))
+      : displayFrameAtSec(end, fps);
+    const api = typeof window !== "undefined" ? window.DevToolsMp4Timeline : null;
+    if (preferSampleFrames && typeof api?.sampleRangeForKeep === "function") {
+      const fr = api.sampleRangeForKeep(timeline, start, end);
+      if (fr) {
+        startF = fr.startF;
+        endF = fr.endF;
+      }
+      const media =
+        timeline.mediaCtsSec && timeline.mediaCtsSec.length === timeline.ctsSec.length
+          ? timeline.mediaCtsSec
+          : timeline.ctsSec;
+      const off = Number(timeline.chromeOffsetSec) || 0;
+      if (media && media.length) {
+        const i0 = Math.min(Math.max(0, startF), media.length - 1);
+        let t0 = Number(media[i0]);
+        const lastSpan = Number(api.sampleSpanSec?.(timeline, media.length - 1)) || 1 / fps;
+        let t1 =
+          endF < media.length
+            ? Number(media[Math.max(0, endF)])
+            : Number(media[media.length - 1]) + lastSpan;
+        // 若误用了已平移数组且无 mediaCtsSec，回退减 offset
+        if (!(timeline.mediaCtsSec && timeline.mediaCtsSec.length) && Math.abs(off) >= 0.002) {
+          t0 -= off;
+          t1 -= off;
+        }
+        if (Number.isFinite(t0) && Number.isFinite(t1) && t1 > t0 + 1e-4) {
+          start = Math.max(0, t0);
+          end = t1;
+        }
+      }
+    }
+    if (endF <= startF) endF = startF + 1;
+    let demuxStartF = startF;
+    let demuxEndF = endF;
+    if (preferSampleFrames && typeof api?.toDemuxFrameIndex === "function") {
+      demuxStartF = api.toDemuxFrameIndex(timeline, startF);
+      demuxEndF = api.toDemuxFrameIndex(timeline, endF);
+      if (demuxEndF <= demuxStartF) demuxEndF = demuxStartF + 1;
+    }
+    return {
+      start,
+      end,
+      startF,
+      endF,
+      demuxStartF,
+      demuxEndF,
+      dur: Math.max(1e-4, end - start),
+    };
+  }
+
+  /**
    * 按 keepRangesForEncode 切出 trim+cutouts 后的 mp4（wasm ffmpeg）。
    * @returns {Promise<{ file: File, blob: Blob, duration: number, srcW: number, srcH: number, filename: string }>}
    */
@@ -4069,65 +4227,9 @@
       const n = Math.max(0, Number(t) || 0);
       return (Math.round(n * 1e6) / 1e6).toFixed(6);
     };
-    const resolveBounds = (k) => {
-      let start = Math.max(0, Number(k.start) || 0);
-      let end = Math.max(start + 0.05, Number(k.end) || 0);
-      let startF = Number.isFinite(Number(k.startF))
-        ? Math.round(Number(k.startF))
-        : displayFrameAtSec(start, keepFps);
-      let endF = Number.isFinite(Number(k.endF))
-        ? Math.round(Number(k.endF))
-        : displayFrameAtSec(end, keepFps);
-      if (preferSampleFrames && window.DevToolsMp4Timeline?.sampleRangeForKeep) {
-        const fr = window.DevToolsMp4Timeline.sampleRangeForKeep(timeline, start, end);
-        if (fr) {
-          startF = fr.startF;
-          endF = fr.endF;
-        }
-        // ffmpeg sec 必须用媒体时钟（校准前）；ctsSec 可能已平移到 Chrome
-        const media =
-          timeline.mediaCtsSec && timeline.mediaCtsSec.length === timeline.ctsSec.length
-            ? timeline.mediaCtsSec
-            : timeline.ctsSec;
-        const off = Number(timeline.chromeOffsetSec) || 0;
-        if (media && media.length) {
-          let t0 = Number(media[Math.min(startF, media.length - 1)]);
-          const lastSpan =
-            Number(window.DevToolsMp4Timeline.sampleSpanSec?.(timeline, media.length - 1)) || 1 / keepFps;
-          let t1 =
-            endF < media.length
-              ? Number(media[endF])
-              : Number(media[media.length - 1]) + lastSpan;
-          // 若误用了已平移数组且无 mediaCtsSec，回退减 offset
-          if (!(timeline.mediaCtsSec && timeline.mediaCtsSec.length) && Math.abs(off) >= 0.002) {
-            t0 -= off;
-            t1 -= off;
-          }
-          if (Number.isFinite(t0) && Number.isFinite(t1) && t1 > t0 + 1e-4) {
-            start = Math.max(0, t0);
-            end = Math.max(start + 0.05, t1);
-          }
-        }
-      }
-      if (endF <= startF) endF = startF + 1;
-      // ffmpeg start_frame 从 demux 后第 0 帧计（editlist 后），不是裸 stts 下标
-      let demuxStartF = startF;
-      let demuxEndF = endF;
-      if (preferSampleFrames && window.DevToolsMp4Timeline?.toDemuxFrameIndex) {
-        demuxStartF = window.DevToolsMp4Timeline.toDemuxFrameIndex(timeline, startF);
-        demuxEndF = window.DevToolsMp4Timeline.toDemuxFrameIndex(timeline, endF);
-        if (demuxEndF <= demuxStartF) demuxEndF = demuxStartF + 1;
-      }
-      return {
-        start,
-        end,
-        startF,
-        endF,
-        demuxStartF,
-        demuxEndF,
-        dur: Math.max(0.05, end - start),
-      };
-    };
+    const resolveBounds = (k) => resolveKeepExportBounds(k, timeline, keepFps);
+    const floorSpan = (sec) =>
+      preferSampleFrames ? Math.max(1e-4, Number(sec) || 0) : Math.max(0.05, Number(sec) || 0);
 
     const x264 = [
       "-c:v",
@@ -4184,7 +4286,7 @@
         const spanSec = useFrame && !preferSampleFrames
           ? (b.demuxEndF - b.demuxStartF) / keepFps
           : b.dur;
-        spans.push(Math.max(0.05, spanSec));
+        spans.push(floorSpan(spanSec));
         log.push({
           i,
           mode: `onepass-${mode}`,
@@ -4285,7 +4387,7 @@
         }
         if (!one) throw new Error(`切片失败（段 ${i + 1}/${keeps.length}）`);
         parts.push(one.out);
-        segmentSpans.push(Math.max(0.05, Number(one.spanSec) || 0));
+        segmentSpans.push(floorSpan(one.spanSec));
         sliceLog.push({
           i,
           mode: one.mode,
