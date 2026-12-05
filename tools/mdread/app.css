@@ -675,6 +675,42 @@ body.theme-modal-open { overflow: hidden; }
 .mdm-mermaid-dl { right: 3.1rem; }
 .mdm-mermaid-error { border-left: 3px solid var(--err); opacity: 0.92; }
 
+.mdm-img-wrap {
+  position: relative;
+  display: inline-block;
+  max-width: 100%;
+  margin: 0.5rem 0;
+  vertical-align: top;
+}
+.mdm-img-wrap > img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  cursor: zoom-in;
+}
+.mdm-img-toolbar {
+  position: absolute;
+  top: 0.3rem;
+  right: 0.3rem;
+  z-index: 2;
+  display: flex;
+  gap: 0.25rem;
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+.mdm-img-wrap:hover .mdm-img-toolbar { opacity: 1; }
+.mdm-img-btn {
+  padding: 0.1rem 0.45rem;
+  font-size: 0.72rem;
+  line-height: 1.5;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--muted);
+  cursor: pointer;
+}
+.preview .mdm-task-cb { cursor: pointer; }
+
 .mdm-code-toolbar, .mdm-table-toolbar {
   position: absolute;
   top: 0.3rem;
@@ -853,6 +889,18 @@ html[data-theme-scheme="light"] .lb-host.is-code pre {
   padding: 0.35rem 0.65rem;
   white-space: nowrap;
 }
+.lb-stage.is-img-mode { cursor: grab; }
+.lb-stage.is-img-mode.is-dragging { cursor: grabbing; }
+.lb-host.is-img img {
+  display: block;
+  max-width: min(92vw, 1400px);
+  max-height: 82vh;
+  width: auto;
+  height: auto;
+  user-select: none;
+  -webkit-user-select: none;
+  pointer-events: none;
+}
 .lb-toolbar {
   display: flex;
   justify-content: center;
@@ -900,7 +948,7 @@ html[data-theme-scheme="light"] .lb-host.is-code pre {
   .layout { grid-template-columns: 1fr; }
   .outline { display: none !important; }
   .stage { padding: 0.65rem 0.75rem 2rem; }
-  .mdm-code-toolbar, .mdm-table-toolbar { opacity: 1; }
+  .mdm-code-toolbar, .mdm-table-toolbar, .mdm-img-toolbar { opacity: 1; }
   .drop-hint { padding: 1.5rem 1rem; }
   .empty-zone { padding: 1.25rem 0.9rem 1.15rem; }
   .empty-actions { width: 100%; }
@@ -908,5 +956,5 @@ html[data-theme-scheme="light"] .lb-host.is-code pre {
 }
 
 @media (hover: none) {
-  .mdm-code-toolbar, .mdm-table-toolbar { opacity: 1; }
+  .mdm-code-toolbar, .mdm-table-toolbar, .mdm-img-toolbar { opacity: 1; }
 }

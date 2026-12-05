@@ -358,6 +358,58 @@
   }
 
   /**
+   * 切换正文里第 index 个任务复选框（0-based）。
+   * 跳过 fenced 代码块，避免 ``` 里的 `- [ ]` 抢序号导致「点了没反应」。
+   * @returns {{ text: string, checked: boolean, index: number, at: number } | null}
+   */
+  function toggleMarkdownTask(text, index) {
+    const src = String(text ?? "");
+    const want = Number(index);
+    if (!Number.isFinite(want) || want < 0) return null;
+    const lines = src.split("\n");
+    let inFence = false;
+    let fenceMark = "";
+    let seen = 0;
+    let pos = 0;
+    const re = /^(\s*(?:[-*+]|\d+[.)])\s+)\[([ xX])\](.*)$/;
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      const fence = /^\s*(```|~~~)/.exec(line);
+      if (fence) {
+        const mark = fence[1];
+        if (!inFence) {
+          inFence = true;
+          fenceMark = mark;
+        } else if (line.trim().startsWith(fenceMark)) {
+          inFence = false;
+          fenceMark = "";
+        }
+        pos += line.length + 1;
+        continue;
+      }
+      if (!inFence) {
+        const m = re.exec(line);
+        if (m) {
+          if (seen === want) {
+            const nextChecked = String(m[2]).toLowerCase() !== "x";
+            const mark = nextChecked ? "x" : " ";
+            lines[i] = `${m[1]}[${mark}]${m[3]}`;
+            return {
+              text: lines.join("\n"),
+              checked: nextChecked,
+              index: want,
+              at: pos + m[1].length + 1,
+            };
+          }
+          seen += 1;
+        }
+      }
+      pos += line.length + 1;
+    }
+    return null;
+  }
+
+  /**
    * Mermaid/SVG 导出尺寸：优先 viewBox / 绝对宽高，勿被 width=100% 的屏上缩略尺寸压扁。
    * @param {{viewBoxW?:number,viewBoxH?:number,attrW?:string,attrH?:string,baseW?:number,baseH?:number,rectW?:number,rectH?:number}} input
    */
@@ -399,6 +451,7 @@
     joinDocPath,
     isMermaidSvgTextHit,
     measureSvgExportSize,
+    toggleMarkdownTask,
   };
   if (typeof window !== "undefined") window.DevToolsMdmPure = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;

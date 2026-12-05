@@ -135,8 +135,10 @@
 
   function applyTaskLists(root) {
     root.querySelectorAll("li").forEach((li) => {
+      if (li.querySelector(":scope > input.mdm-task-cb, :scope > p > input.mdm-task-cb")) return;
       const holder = li.firstElementChild?.tagName === "P" ? li.firstElementChild : li;
-      const node = holder.firstChild;
+      let node = holder.firstChild;
+      while (node && node.nodeType === 3 && !/\S/.test(node.nodeValue || "")) node = node.nextSibling;
       if (!node || node.nodeType !== 3) return;
       const m = node.nodeValue.match(/^\[([ xX])\]\s+/);
       if (!m) return;
@@ -145,7 +147,7 @@
       cb.type = "checkbox";
       cb.checked = m[1].toLowerCase() === "x";
       cb.className = "mdm-task-cb";
-      cb.disabled = true;
+      cb.title = "点击切换完成状态";
       holder.insertBefore(cb, holder.firstChild);
       li.classList.add("mdm-task");
     });
@@ -248,6 +250,27 @@
         bar.appendChild(b);
       });
       pre.appendChild(bar);
+    });
+
+    root.querySelectorAll("img").forEach((img) => {
+      if (img.classList.contains("mdm-img-missing")) return;
+      if (img.closest(".mdm-img-wrap") || img.closest(".mdm-mermaid") || img.closest(".lb-host")) return;
+      const parent = img.parentNode;
+      if (!parent) return;
+      const wrap = document.createElement("div");
+      wrap.className = "mdm-img-wrap";
+      parent.insertBefore(wrap, img);
+      wrap.appendChild(img);
+      const bar = document.createElement("div");
+      bar.className = "mdm-img-toolbar";
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "ghost-btn mdm-img-btn";
+      b.dataset.act = "zoom";
+      b.textContent = "放大";
+      b.title = "放大查看";
+      bar.appendChild(b);
+      wrap.appendChild(bar);
     });
 
     root.querySelectorAll("table").forEach((table) => {
@@ -403,6 +426,7 @@
       stage.classList.toggle("is-svg-mode", mode === "svg");
       stage.classList.toggle("is-code-mode", mode === "code");
       stage.classList.toggle("is-table-mode", mode === "table");
+      stage.classList.toggle("is-img-mode", mode === "img");
       stage.classList.toggle("is-dragging", Boolean(view.dragging));
       stage.classList.toggle("is-over-text", mode === "svg" && Boolean(overText));
     };
@@ -466,7 +490,15 @@
     function syncDlMenu() {
       if (dlSrcBtn) {
         dlSrcBtn.textContent =
-          mode === "svg" ? "SVG" : mode === "table" ? "CSV" : mode === "code" ? "源码文件" : "源文件";
+          mode === "svg"
+            ? "SVG"
+            : mode === "table"
+              ? "CSV"
+              : mode === "code"
+                ? "源码文件"
+                : mode === "img"
+                  ? "原图"
+                  : "源文件";
       }
     }
 
@@ -556,13 +588,24 @@
         } else if (mode === "table") {
           downloadBlob(new Blob(["\ufeff" + (payload.csv || "")], { type: "text/csv;charset=utf-8" }), "table.csv");
           toast?.("已下载 table.csv");
+        } else if (mode === "img" && payload.src) {
+          try {
+            const res = await fetch(payload.src);
+            const blob = await res.blob();
+            const name = payload.name || "image.png";
+            downloadBlob(blob, name);
+            toast?.(`已下载 ${name}`);
+          } catch (err) {
+            toast?.(`下载失败：${err?.message || err}`);
+          }
         }
         if (dlWrap) dlWrap.open = false;
         return;
       }
       const mime = fmt === "jpeg" ? "image/jpeg" : fmt === "webp" ? "image/webp" : "image/png";
       const ext = fmt === "jpeg" ? "jpg" : fmt;
-      const base = mode === "code" ? "code" : mode === "table" ? "table" : "mermaid-chart";
+      const base =
+        mode === "code" ? "code" : mode === "table" ? "table" : mode === "img" ? "image" : "mermaid-chart";
       exporting = true;
       const sum = dlg.querySelector("#mdread-lb-dl-sum");
       if (sum) sum.textContent = "导出中…";
@@ -574,6 +617,21 @@
           const wrap = document.createElement("div");
           wrap.innerHTML = payload.svg;
           blob = await rasterizeDomAsImage(wrap, mime);
+        } else if (mode === "img" && payload.src) {
+          const img = host.querySelector("img") || Object.assign(new Image(), { src: payload.src });
+          await new Promise((resolve, reject) => {
+            if (img.complete && img.naturalWidth) resolve();
+            else {
+              img.onload = () => resolve();
+              img.onerror = () => reject(new Error("图片加载失败"));
+            }
+          });
+          const canvas = document.createElement("canvas");
+          canvas.width = img.naturalWidth || img.width || 1;
+          canvas.height = img.naturalHeight || img.height || 1;
+          const ctx = canvas.getContext("2d");
+          ctx.drawImage(img, 0, 0);
+          blob = await new Promise((resolve) => canvas.toBlob(resolve, mime, fmt === "jpeg" ? 0.92 : undefined));
         } else {
           blob = await rasterizeDomAsImage(host, mime);
         }
@@ -614,6 +672,12 @@
         host.appendChild(pre);
       } else if (kind === "table") {
         host.appendChild(data.node);
+      } else if (kind === "img") {
+        const img = document.createElement("img");
+        img.src = data.src || "";
+        img.alt = data.alt || "";
+        img.draggable = false;
+        host.appendChild(img);
       }
       if (cap) cap.textContent = caption || "";
       syncDlMenu();
@@ -630,8 +694,47 @@
     return { open, close };
   }
 
-  function bindPreviewClicks(root, lb, toast) {
+  function openImgLightbox(lb, img, toast) {
+    if (!img || img.classList.contains("mdm-img-missing")) return;
+    const src = img.currentSrc || img.src || "";
+    if (!src || src === window.location.href) {
+      toast?.("图片无法放大预览");
+      return;
+    }
+    const rel = img.getAttribute("data-mdread-asset") || "";
+    const name = (rel.split("/").pop() || img.getAttribute("alt") || "image").replace(/[^\w\u4e00-\u9fff.-]+/g, "_") || "image";
+    lb.open(
+      "img",
+      { src, alt: img.getAttribute("alt") || "", name },
+      "图片 · 滚轮缩放 · 拖动平移 · 可下载原图/图片"
+    );
+  }
+
+  function bindPreviewClicks(root, lb, toast, hooks) {
+    const onTaskToggle = typeof hooks?.onTaskToggle === "function" ? hooks.onTaskToggle : null;
     root.addEventListener("click", (e) => {
+      const cb = e.target.closest?.("input.mdm-task-cb");
+      if (cb && root.contains(cb)) {
+        e.preventDefault();
+        const all = [...root.querySelectorAll("input.mdm-task-cb")];
+        const n = all.indexOf(cb);
+        if (n < 0) return;
+        const want = !cb.checked;
+        cb.checked = want; // 先立刻反馈；写盘失败再回滚
+        if (!onTaskToggle) return;
+        void Promise.resolve(onTaskToggle(n, want)).then((ok) => {
+          if (ok === false) cb.checked = !want;
+        });
+        return;
+      }
+      const imgBtn = e.target.closest?.(".mdm-img-btn");
+      if (imgBtn && root.contains(imgBtn)) {
+        e.preventDefault();
+        const wrap = imgBtn.closest(".mdm-img-wrap");
+        const img = wrap?.querySelector("img");
+        if (img) openImgLightbox(lb, img, toast);
+        return;
+      }
       const zoomM = e.target.closest?.(".mdm-mermaid-zoom");
       if (zoomM && root.contains(zoomM)) {
         e.preventDefault();
@@ -714,6 +817,13 @@
           );
         }
       }
+    });
+    root.addEventListener("dblclick", (e) => {
+      const img = e.target.closest?.("img");
+      if (!img || !root.contains(img)) return;
+      if (img.closest?.(".mdm-mermaid") || img.closest?.(".lb-host")) return;
+      e.preventDefault();
+      openImgLightbox(lb, img, toast);
     });
   }
 
@@ -798,7 +908,8 @@
    *   preview: HTMLElement,
    *   outline?: HTMLElement|null,
    *   toast?: (s:string)=>void,
-   *   resolveAsset?: (rel: string) => Promise<Blob|null|undefined>
+   *   resolveAsset?: (rel: string) => Promise<Blob|null|undefined>,
+   *   onTaskToggle?: (index:number, wantChecked:boolean) => boolean|Promise<boolean|void>
    * }} opts
    */
   function createPreview(opts) {
@@ -806,10 +917,11 @@
     const outline = opts.outline || null;
     const toast = opts.toast || (() => {});
     let resolveAsset = typeof opts.resolveAsset === "function" ? opts.resolveAsset : null;
+    let onTaskToggle = typeof opts.onTaskToggle === "function" ? opts.onTaskToggle : null;
     let md = null;
     const assetUrlCache = new Map();
     const lb = createLightbox(toast);
-    bindPreviewClicks(preview, lb, toast);
+    bindPreviewClicks(preview, lb, toast, { onTaskToggle: (...a) => onTaskToggle?.(...a) });
 
     outline?.addEventListener("click", (e) => {
       const btn = e.target.closest?.("[data-id]");
@@ -825,6 +937,9 @@
       },
       setResolveAsset(fn) {
         resolveAsset = typeof fn === "function" ? fn : null;
+      },
+      setOnTaskToggle(fn) {
+        onTaskToggle = typeof fn === "function" ? fn : null;
       },
       async render(text) {
         await ensureVendors();

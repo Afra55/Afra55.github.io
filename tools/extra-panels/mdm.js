@@ -3354,6 +3354,18 @@
       dom.addEventListener(
         "paste",
         async (e) => {
+          // Ctrl+F 搜框 / 替换框 / 其它 CM panel 输入：勿抢粘贴（否则富文本会被塞进正文）
+          const t = e.target;
+          if (
+            t &&
+            (t.tagName === "INPUT" ||
+              t.tagName === "TEXTAREA" ||
+              t.closest?.(".cm-panels") ||
+              t.closest?.(".cm-textfield") ||
+              t.closest?.(".cm-panel"))
+          ) {
+            return;
+          }
           const files = [...(e.clipboardData?.files || [])];
           for (const it of e.clipboardData?.items || []) {
             if (it.kind === "file") {
@@ -3427,8 +3439,10 @@
     /** `- [ ]` / `- [x]` → 复选框（markdown-it 默认不支持任务列表） */
     function applyTaskLists(root) {
       root.querySelectorAll("li").forEach((li) => {
+        if (li.querySelector(":scope > input.mdm-task-cb, :scope > p > input.mdm-task-cb")) return;
         const holder = li.firstElementChild && li.firstElementChild.tagName === "P" ? li.firstElementChild : li;
-        const node = holder.firstChild;
+        let node = holder.firstChild;
+        while (node && node.nodeType === 3 && !/\S/.test(node.nodeValue || "")) node = node.nextSibling;
         if (!node || node.nodeType !== 3) return;
         const m = node.nodeValue.match(/^\[([ xX])\]\s+/);
         if (!m) return;
@@ -3443,29 +3457,22 @@
       });
     }
 
-    /** 预览里点击任务复选框 → 回写编辑器里第 n 个 `- [ ]` 状态 */
+    /** 预览里点击任务复选框 → 回写编辑器里第 n 个 `- [ ]` 状态（跳过代码块） */
     function toggleTaskCheckbox(cb) {
       const view = state.view;
-      if (!view || !els.preview) return;
+      if (!view || !els.preview) return null;
       const all = [...els.preview.querySelectorAll("input.mdm-task-cb")];
       const n = all.indexOf(cb);
-      if (n < 0) return;
-      const text = getEditorText();
-      const re = /^(\s*(?:[-*+]|\d+[.)])\s+)\[([ xX])\]/gm;
-      let i = 0;
-      let m;
-      let target = null;
-      while ((m = re.exec(text))) {
-        if (i === n) {
-          target = m;
-          break;
-        }
-        i++;
-      }
-      if (!target) return;
-      const at = target.index + target[1].length + 1;
-      const next = String(text[at]).toLowerCase() === "x" ? " " : "x";
-      view.dispatch({ changes: { from: at, to: at + 1, insert: next } });
+      if (n < 0) return null;
+      const flipped =
+        typeof MP.toggleMarkdownTask === "function"
+          ? MP.toggleMarkdownTask(getEditorText(), n)
+          : null;
+      if (!flipped || !(flipped.at >= 0)) return null;
+      view.dispatch({
+        changes: { from: flipped.at, to: flipped.at + 1, insert: flipped.checked ? "x" : " " },
+      });
+      return flipped.checked;
     }
 
     /** 给预览里的标题生成锚点 id，使 `[x](#标题)` 可跳转 */
@@ -8028,7 +8035,9 @@
       const cb = e.target.closest?.("input.mdm-task-cb");
       if (cb) {
         e.preventDefault();
-        toggleTaskCheckbox(cb);
+        const next = toggleTaskCheckbox(cb);
+        // preventDefault 拦了原生勾选；预览去抖前先立刻同步视觉，避免「点了没反应」
+        if (typeof next === "boolean") cb.checked = next;
         return;
       }
       // 点预览里的标题 → 编辑器跳到对应标题（分屏时同步高亮大纲）

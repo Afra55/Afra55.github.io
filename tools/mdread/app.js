@@ -17,14 +17,18 @@
   const LIVE_KEY = "devtools-mdread-live";
   const READ_THEME_KEY = "devtools-mdread-theme-v1";
   const READ_CUSTOM_KEY = "devtools-mdread-theme-custom-v1";
+  const SESSION_IDB = "devtools-mdread";
+  const SESSION_IDB_VER = 1;
+  const SESSION_KEY = "session-v1";
   let currentName = "";
   let engine = null;
   let hasDoc = false;
-  /** @type {{ kind: "" | "handle" | "mdm" | "blob", handle: FileSystemFileHandle | null, mdmId: string, fileMtime: number, watchText: string }} */
+  /** @type {{ kind: "" | "handle" | "mdm" | "blob", handle: FileSystemFileHandle | null, mdmId: string, fileName: string, fileMtime: number, watchText: string }} */
   const source = {
     kind: "",
     handle: null,
     mdmId: "",
+    fileName: "",
     fileMtime: 0,
     watchText: "",
   };
@@ -32,6 +36,98 @@
   let watchBound = false;
   let toastTimer = 0;
   let applyingLive = false;
+  let sessionDbPromise = null;
+  let persistTimer = 0;
+
+  const isFreshLaunch = (() => {
+    try {
+      return new URLSearchParams(location.search).has("fresh");
+    } catch (_) {
+      return false;
+    }
+  })();
+
+  function openSessionIdb() {
+    if (sessionDbPromise) return sessionDbPromise;
+    sessionDbPromise = new Promise((resolve, reject) => {
+      const req = indexedDB.open(SESSION_IDB, SESSION_IDB_VER);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains("kv")) db.createObjectStore("kv");
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error || new Error("无法打开阅读会话存储"));
+    });
+    return sessionDbPromise;
+  }
+
+  async function sessionIdbGet(key) {
+    const db = await openSessionIdb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction("kv", "readonly");
+      const req = tx.objectStore("kv").get(key);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async function sessionIdbSet(key, value) {
+    const db = await openSessionIdb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction("kv", "readwrite");
+      tx.objectStore("kv").put(value, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  async function sessionIdbDel(key) {
+    const db = await openSessionIdb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction("kv", "readwrite");
+      tx.objectStore("kv").delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  function schedulePersistSession() {
+    window.clearTimeout(persistTimer);
+    persistTimer = window.setTimeout(() => {
+      void persistSession();
+    }, 200);
+  }
+
+  async function persistSession() {
+    if (!hasDoc || !source.kind) {
+      try {
+        await sessionIdbDel(SESSION_KEY);
+      } catch (_) {}
+      return;
+    }
+    try {
+      await sessionIdbSet(SESSION_KEY, {
+        v: 1,
+        kind: source.kind,
+        handle: source.kind === "handle" ? source.handle : null,
+        mdmId: source.mdmId || "",
+        fileName: source.fileName || currentName || "",
+        name: currentName || "",
+        fileMtime: source.fileMtime || 0,
+        // blob / 无 handle 时保留正文，刷新不丢；有 handle 时刷新会再读盘
+        text: source.kind === "handle" ? "" : source.watchText || "",
+        t: Date.now(),
+      });
+    } catch (_) {
+      /* 配额 / 隐私模式：忽略 */
+    }
+  }
+
+  async function clearSession() {
+    try {
+      await sessionIdbDel(SESSION_KEY);
+    } catch (_) {}
+  }
 
   /**
    * 护眼取向：偏低对比、少纯黑纯白、暖/中性纸感；默认纸张。
@@ -299,10 +395,99 @@
     source.kind = "";
     source.handle = null;
     source.mdmId = "";
+    source.fileName = "";
     source.fileMtime = 0;
     source.watchText = "";
     mdmDirHandleTried = false;
     mdmDirHandleCache = null;
+  }
+
+  async function ensureHandlePermission(handle, mode) {
+    if (!handle) return false;
+    if (typeof handle.queryPermission !== "function") return true;
+    try {
+      let q = await handle.queryPermission({ mode });
+      if (q !== "granted" && typeof handle.requestPermission === "function") {
+        q = await handle.requestPermission({ mode });
+      }
+      return q === "granted";
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async function writeTextToHandle(handle, text) {
+    if (!handle?.createWritable) throw new Error("当前浏览器不支持写回文件");
+    const ok = await ensureHandlePermission(handle, "readwrite");
+    if (!ok) throw new Error("未获得写文件权限，请重新打开该文件");
+    const w = await handle.createWritable();
+    await w.write(String(text ?? ""));
+    await w.close();
+    try {
+      const f = await handle.getFile();
+      source.fileMtime = f.lastModified || Date.now();
+    } catch (_) {
+      source.fileMtime = Date.now();
+    }
+  }
+
+  async function writeTextToMdmFile(fileName, text) {
+    const dir = await getMdmDirHandle();
+    if (!dir) throw new Error("无 MDM 库目录权限");
+    const ok = await ensureHandlePermission(dir, "readwrite");
+    if (!ok) throw new Error("未获得库目录写权限");
+    const fh = await dir.getFileHandle(fileName, { create: false });
+    await writeTextToHandle(fh, text);
+  }
+
+  async function toggleTaskInCurrentDoc(index) {
+    const MP = window.DevToolsMdmPure;
+    const flip =
+      MP && typeof MP.toggleMarkdownTask === "function"
+        ? MP.toggleMarkdownTask(source.watchText || "", index)
+        : null;
+    if (!flip) {
+      toast("未找到对应任务项（可能在代码块内）");
+      return false;
+    }
+    source.watchText = flip.text;
+    try {
+      if (source.kind === "handle" && source.handle) {
+        await writeTextToHandle(source.handle, flip.text);
+      } else if (source.kind === "mdm" && source.fileName) {
+        // 库文件可能带 front-matter：优先读全文件再切换
+        let full = flip.text;
+        try {
+          const blob = await readAssetFromMdm(source.fileName);
+          if (blob) {
+            const disk = await blob.text();
+            const diskFlip = MP.toggleMarkdownTask(disk, index);
+            if (diskFlip) full = diskFlip.text;
+          }
+        } catch (_) {}
+        await writeTextToMdmFile(source.fileName, full);
+        source.watchText = full;
+        try {
+          localStorage.setItem(
+            LIVE_KEY,
+            JSON.stringify({
+              id: source.mdmId,
+              fileName: source.fileName,
+              fileMtime: source.fileMtime || Date.now(),
+              text: full,
+              title: currentName.replace(/\.(md|markdown|txt)$/i, ""),
+              t: Date.now(),
+            })
+          );
+        } catch (_) {}
+      }
+      schedulePersistSession();
+      return true;
+    } catch (err) {
+      toast(`任务状态已切换显示，写回失败：${err?.message || err}`);
+      schedulePersistSession();
+      return true; // 显示已改；不回滚勾选
+    }
   }
 
   function startExternalWatch() {
@@ -383,22 +568,21 @@
   async function openFromHandle(handle) {
     if (!handle) return;
     try {
-      if (handle.queryPermission) {
-        let q = await handle.queryPermission({ mode: "read" });
-        if (q !== "granted" && handle.requestPermission) {
-          q = await handle.requestPermission({ mode: "read" });
-        }
-        if (q !== "granted") throw new Error("未获得读文件权限");
-      }
+      const okRead = await ensureHandlePermission(handle, "read");
+      if (!okRead) throw new Error("未获得读文件权限");
+      // 尽量一次要到读写，便于勾选任务写回；拒绝则仍可读
+      await ensureHandlePermission(handle, "readwrite");
       const file = await handle.getFile();
       source.kind = "handle";
       source.handle = handle;
       source.mdmId = "";
+      source.fileName = file.name || "";
       source.fileMtime = file.lastModified || 0;
       const text = await file.text();
       source.watchText = text;
       await openText(text, file.name || "document.md", { keepSource: true });
       startExternalWatch();
+      schedulePersistSession();
     } catch (err) {
       if (err?.name === "AbortError") return;
       setError(err?.message || String(err));
@@ -556,6 +740,7 @@
       outline: outlineBody,
       toast,
       resolveAsset: (rel) => resolveAssetBlob(rel),
+      onTaskToggle: (index) => toggleTaskInCurrentDoc(index),
     });
     await engine.ready();
     return engine;
@@ -570,13 +755,16 @@
     }
     if (!opts.keepSource) clearWatchSource();
     currentName = String(name || "document.md").replace(/^.*[\\/]/, "") || "document.md";
+    if (!source.fileName) source.fileName = currentName;
     document.title = `${currentName} · MD 阅读`;
     if (titleEl) titleEl.textContent = currentName.replace(/\.(md|markdown|txt)$/i, "") || currentName;
     showDocUi(true);
     try {
       const eng = await ensureEngine();
       eng.setResolveAsset?.((rel) => resolveAssetBlob(rel));
+      eng.setOnTaskToggle?.((index) => toggleTaskInCurrentDoc(index));
       await eng.render(src);
+      if (!opts.skipPersist) schedulePersistSession();
     } catch (err) {
       setError(err?.message || String(err));
       showDocUi(false);
@@ -595,6 +783,7 @@
       // <input>/无 handle：无法再读盘，清掉跟盘源
       clearWatchSource();
       source.kind = "blob";
+      source.fileName = name;
       source.fileMtime = file.lastModified || 0;
       source.watchText = text;
     }
@@ -757,17 +946,104 @@
     source.kind = id ? "mdm" : "blob";
     source.handle = null;
     source.mdmId = id;
+    source.fileName = String(handoff.fileName || "") || (handoff.title ? `${handoff.title}.md` : "");
     source.fileMtime = Number(handoff.fileMtime) || Number(handoff.t) || Date.now();
     source.watchText = String(handoff.text ?? "");
     // 新交接：允许重新探测 MDM 文件夹权限
     mdmDirHandleTried = false;
     mdmDirHandleCache = null;
-    void openText(source.watchText, handoff.title ? `${handoff.title}.md` : "from-mdm.md", {
-      keepSource: true,
-    }).then(() => {
+    void (async () => {
+      // 优先读库里最新全文，刷新/勾选写回才准
+      if (source.kind === "mdm" && source.fileName) {
+        try {
+          const blob = await readAssetFromMdm(source.fileName);
+          if (blob) {
+            const disk = await blob.text();
+            if (disk.trim()) {
+              source.watchText = disk;
+              try {
+                const f = blob;
+                source.fileMtime = f.lastModified || source.fileMtime;
+              } catch (_) {}
+            }
+          }
+        } catch (_) {}
+      }
+      await openText(source.watchText, source.fileName || (handoff.title ? `${handoff.title}.md` : "from-mdm.md"), {
+        keepSource: true,
+      });
       if (source.kind === "mdm") startExternalWatch();
-    });
+    })();
     return true;
+  }
+
+  async function restoreSession() {
+    if (isFreshLaunch || allowHandoff) {
+      if (isFreshLaunch) await clearSession();
+      return false;
+    }
+    let sess = null;
+    try {
+      sess = await sessionIdbGet(SESSION_KEY);
+    } catch (_) {
+      return false;
+    }
+    if (!sess || !sess.kind) return false;
+    mdmDirHandleTried = false;
+    mdmDirHandleCache = null;
+    try {
+      if (sess.kind === "handle" && sess.handle) {
+        const ok = await ensureHandlePermission(sess.handle, "read");
+        if (!ok) {
+          toast("请重新打开文件以恢复阅读（需授权）");
+          return false;
+        }
+        await openFromHandle(sess.handle);
+        toast("已恢复并加载文件最新内容");
+        return true;
+      }
+      if (sess.kind === "mdm" && (sess.mdmId || sess.fileName)) {
+        source.kind = "mdm";
+        source.handle = null;
+        source.mdmId = String(sess.mdmId || "");
+        source.fileName = String(sess.fileName || sess.name || "");
+        source.fileMtime = Number(sess.fileMtime) || 0;
+        source.watchText = String(sess.text || "");
+        // 刷新：尽量读盘最新
+        if (source.fileName) {
+          try {
+            const blob = await readAssetFromMdm(source.fileName);
+            if (blob) {
+              source.watchText = await blob.text();
+              source.fileMtime = blob.lastModified || Date.now();
+            }
+          } catch (_) {}
+        }
+        // live 键若更新则覆盖
+        tryApplyLiveFromStore();
+        if (!source.watchText.trim()) return false;
+        await openText(source.watchText, source.fileName || sess.name || "from-mdm.md", {
+          keepSource: true,
+        });
+        startExternalWatch();
+        toast("已恢复并加载最新内容");
+        return true;
+      }
+      if (sess.kind === "blob" && sess.text) {
+        source.kind = "blob";
+        source.handle = null;
+        source.mdmId = "";
+        source.fileName = String(sess.fileName || sess.name || "document.md");
+        source.fileMtime = Number(sess.fileMtime) || 0;
+        source.watchText = String(sess.text || "");
+        await openText(source.watchText, source.fileName, { keepSource: true });
+        toast("已恢复上次阅读内容");
+        return true;
+      }
+    } catch (err) {
+      setError(err?.message || String(err));
+    }
+    return false;
   }
 
   if (!allowHandoff) {
@@ -793,6 +1069,14 @@
       if (e.key === LIVE_KEY && e.newValue) tryApplyLiveFromStore();
     });
   }
+
+  // 刷新 / 往返缓存：恢复会话并再读盘最新
+  if (!allowHandoff) {
+    void restoreSession();
+  }
+  window.addEventListener("pageshow", (e) => {
+    if (e.persisted) void checkExternalChange();
+  });
 
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("./sw.js").catch(() => {});

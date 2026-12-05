@@ -1,8 +1,16 @@
 /* 独立 MD 阅读 PWA · 缓存本目录壳；vendor 网络优先再缓存 */
 "use strict";
 
-const CACHE = "mdread-shell-v22";
-const PRECACHE = ["./", "./index.html", "./app.js", "./app.css", "./preview.js", "./manifest.webmanifest"];
+const CACHE = "mdread-shell-v23";
+const PRECACHE = [
+  "./",
+  "./index.html",
+  "./app.js",
+  "./app.css",
+  "./preview.js",
+  "../lib/mdm-pure.js",
+  "./manifest.webmanifest",
+];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
