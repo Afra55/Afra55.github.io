@@ -81,6 +81,13 @@
       tags: ["ai", "skill", "github"],
     },
     {
+      id: "papermorph",
+      title: "Papermorph",
+      desc: "Agent Skill：把教材变成旁白互动网课、故事变成纸偶动画，书本变成纪录片/竖屏短片与可探索页面；纯静态可自托管（MIT）。",
+      url: "https://github.com/DozenTwelve/Papermorph",
+      tags: ["ai", "skill", "教育", "github"],
+    },
+    {
       id: "strix",
       title: "Strix",
       desc: "开源 AI 渗透测试工具：自主 AI 黑客动态运行你的代码，发现并验证漏洞（真实 PoC），多智能体协同；需 Docker + LLM 密钥（Apache-2.0）。仅限已授权目标。",
