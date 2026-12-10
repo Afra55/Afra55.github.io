@@ -1740,23 +1740,25 @@ body:has(#mdm.tool-panel.is-workspace-active) #memo-temp-prompt-stack {
   box-sizing: border-box;
 }
 
-/* 桌面大弹层：约 98vw × 96vh，只留少许边距表明是弹框；手机近全屏 */
+/* 大弹层：纯视口单位，接近窗口并留边距；禁止写死 max-px，缩放窗口实时跟随 */
 .memo-preview-dlg {
-  width: min(98vw, 1600px);
-  max-width: min(98vw, 1600px);
-  height: min(96vh, 1100px);
-  max-height: min(96vh, 1100px);
+  width: min(96vw, calc(100vw - 1.5rem));
+  max-width: min(96vw, calc(100vw - 1.5rem));
+  height: min(94vh, calc(100vh - 1.5rem));
+  max-height: min(94vh, calc(100vh - 1.5rem));
   margin: auto;
   padding: 0;
   border: 1px solid var(--line);
   border-radius: 14px;
   background: var(--panel-strong);
   box-shadow: 0 22px 64px rgba(0, 0, 0, 0.45);
+  box-sizing: border-box;
+  overflow: hidden;
 }
 
 .memo-preview-dlg[data-preview-kind="text"] {
-  width: min(98vw, 1400px);
-  max-width: min(98vw, 1400px);
+  width: min(96vw, calc(100vw - 1.5rem));
+  max-width: min(96vw, calc(100vw - 1.5rem));
 }
 
 .memo-preview-dlg[data-preview-kind="audio"],
@@ -1764,19 +1766,23 @@ body:has(#mdm.tool-panel.is-workspace-active) #memo-temp-prompt-stack {
   width: min(92vw, 440px);
   max-width: min(92vw, 440px);
   height: auto;
-  max-height: min(96vh, 520px);
+  max-height: min(90vh, calc(100vh - 1.5rem));
 }
 
 .memo-preview-dlg[data-preview-kind="image"],
 .memo-preview-dlg[data-preview-kind="gif"] {
-  width: min(98vw, 1600px);
-  max-width: min(98vw, 1600px);
+  width: min(96vw, calc(100vw - 1.5rem));
+  max-width: min(96vw, calc(100vw - 1.5rem));
+  height: min(94vh, calc(100vh - 1.5rem));
+  max-height: min(94vh, calc(100vh - 1.5rem));
 }
 
 .memo-preview-dlg[data-preview-kind="video"],
 .memo-preview-dlg[data-preview-kind="pdf"] {
-  width: min(98vw, 1600px);
-  max-width: min(98vw, 1600px);
+  width: min(96vw, calc(100vw - 1.5rem));
+  max-width: min(96vw, calc(100vw - 1.5rem));
+  height: min(94vh, calc(100vh - 1.5rem));
+  max-height: min(94vh, calc(100vh - 1.5rem));
 }
 
 .memo-preview-dlg[open] {

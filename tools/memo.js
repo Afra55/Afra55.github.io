@@ -5555,7 +5555,12 @@
     $("#memo-zoom-reset")?.addEventListener("click", () => fitImageZoom());
     window.addEventListener("resize", () => {
       if (!isImagePreviewOpen() || !lightboxImg?.naturalWidth) return;
+      // 弹框靠 vw/vh 变宽高后，按比例重算 fit；接近「适配」时重新居中
       const rel = imgZoom.fit > 0 ? imgZoom.scale / imgZoom.fit : 1;
+      if (Math.abs(rel - 1) < 0.04) {
+        fitImageZoom();
+        return;
+      }
       const nw = lightboxImg.naturalWidth;
       const nh = lightboxImg.naturalHeight || 1;
       const rw = zoomWrap.clientWidth || 1;
@@ -5847,19 +5852,13 @@
     if (stage) stage.dataset.previewKind = k;
   }
 
-  function syncPreviewDialogWidth(kind) {
+  /** 预览弹框尺寸交给 CSS 视口单位；清掉历史内联 px，缩放窗口才能实时跟随 */
+  function syncPreviewDialogWidth(_kind) {
     if (!lightbox) return;
     lightbox.style.width = "";
     lightbox.style.maxWidth = "";
-    const main = $(".memo-main") || itemList?.closest?.(".shell") || itemList;
-    const lw = Math.round(main?.getBoundingClientRect?.().width || 0);
-    const vw = Math.round((window.innerWidth || 800) * 0.96);
-    // 文本/图文类至少与列表同宽，阅读更舒服
-    if (lw > 240 && ["text", "image", "gif", "video", "pdf"].includes(kind)) {
-      const w = Math.min(vw, Math.max(lw, kind === "text" ? lw : Math.min(lw + 40, 1100)));
-      lightbox.style.width = `${w}px`;
-      lightbox.style.maxWidth = `${Math.min(vw, 1100)}px`;
-    }
+    lightbox.style.height = "";
+    lightbox.style.maxHeight = "";
   }
 
   function previewTypeLabel(item, kind) {
@@ -6195,6 +6194,8 @@
     if (lightbox) {
       lightbox.style.width = "";
       lightbox.style.maxWidth = "";
+      lightbox.style.height = "";
+      lightbox.style.maxHeight = "";
     }
     lightbox?.classList.remove("is-fs");
     if (document.fullscreenElement) {
