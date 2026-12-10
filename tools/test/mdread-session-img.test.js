@@ -32,6 +32,12 @@ t("刷新读盘最新：handle getFile / mdm readAsset", () => {
   assert.ok(app.includes("pageshow"));
 });
 
+t("勾选写回：忽略自写 echo，重载保滚动", () => {
+  assert.ok(app.includes("ignoreExternalUntil") || app.includes("shouldIgnoreExternal"));
+  assert.ok(app.includes("preserveScroll"));
+  assert.ok(app.includes("sameMdText"));
+});
+
 t("图片放大：工具条 + lightbox img + 双击", () => {
   assert.ok(preview.includes("mdm-img-wrap"));
   assert.ok(preview.includes('kind === "img"') || preview.includes('mode === "img"'));

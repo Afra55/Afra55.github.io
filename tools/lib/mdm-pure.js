@@ -357,15 +357,24 @@
     return Boolean(insideForeignObject);
   }
 
+  /** 比较用：去 BOM、统一换行，避免自写回后 CRLF≠LF 误判为外部修改 */
+  function normalizeMdText(text) {
+    return String(text ?? "")
+      .replace(/^\uFEFF/, "")
+      .replace(/\r\n/g, "\n")
+      .replace(/\r/g, "\n");
+  }
+
   /**
-   * 切换正文里第 index 个任务复选框（0-based）。
-   * 跳过 fenced 代码块，避免 ``` 里的 `- [ ]` 抢序号导致「点了没反应」。
-   * @returns {{ text: string, checked: boolean, index: number, at: number } | null}
+   * 把正文里第 index 个任务复选框设为 checked（0-based）。
+   * 跳过 fenced 代码块，避免 ``` 里的 `- [ ]` 抢序号。
+   * @returns {{ text: string, checked: boolean, index: number, at: number, changed: boolean } | null}
    */
-  function toggleMarkdownTask(text, index) {
+  function setMarkdownTask(text, index, checked) {
     const src = String(text ?? "");
     const want = Number(index);
     if (!Number.isFinite(want) || want < 0) return null;
+    const nextChecked = Boolean(checked);
     const lines = src.split("\n");
     let inFence = false;
     let fenceMark = "";
@@ -391,20 +400,70 @@
         const m = re.exec(line);
         if (m) {
           if (seen === want) {
-            const nextChecked = String(m[2]).toLowerCase() !== "x";
+            const curChecked = String(m[2]).toLowerCase() === "x";
+            const at = pos + m[1].length + 1;
+            if (curChecked === nextChecked) {
+              return {
+                text: src,
+                checked: nextChecked,
+                index: want,
+                at,
+                changed: false,
+              };
+            }
             const mark = nextChecked ? "x" : " ";
             lines[i] = `${m[1]}[${mark}]${m[3]}`;
             return {
               text: lines.join("\n"),
               checked: nextChecked,
               index: want,
-              at: pos + m[1].length + 1,
+              at,
+              changed: true,
             };
           }
           seen += 1;
         }
       }
       pos += line.length + 1;
+    }
+    return null;
+  }
+
+  /**
+   * 切换正文里第 index 个任务复选框（0-based）。
+   * @returns {{ text: string, checked: boolean, index: number, at: number, changed: boolean } | null}
+   */
+  function toggleMarkdownTask(text, index) {
+    const src = String(text ?? "");
+    const want = Number(index);
+    if (!Number.isFinite(want) || want < 0) return null;
+    const lines = src.split("\n");
+    let inFence = false;
+    let fenceMark = "";
+    let seen = 0;
+    const re = /^(\s*(?:[-*+]|\d+[.)])\s+)\[([ xX])\](.*)$/;
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      const fence = /^\s*(```|~~~)/.exec(line);
+      if (fence) {
+        const mark = fence[1];
+        if (!inFence) {
+          inFence = true;
+          fenceMark = mark;
+        } else if (line.trim().startsWith(fenceMark)) {
+          inFence = false;
+          fenceMark = "";
+        }
+        continue;
+      }
+      if (inFence) continue;
+      const m = re.exec(line);
+      if (!m) continue;
+      if (seen === want) {
+        const nextChecked = String(m[2]).toLowerCase() !== "x";
+        return setMarkdownTask(src, want, nextChecked);
+      }
+      seen += 1;
     }
     return null;
   }
@@ -451,6 +510,8 @@
     joinDocPath,
     isMermaidSvgTextHit,
     measureSvgExportSize,
+    normalizeMdText,
+    setMarkdownTask,
     toggleMarkdownTask,
   };
   if (typeof window !== "undefined") window.DevToolsMdmPure = api;

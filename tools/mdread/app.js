@@ -38,6 +38,39 @@
   let applyingLive = false;
   let sessionDbPromise = null;
   let persistTimer = 0;
+  /** 自己勾选写盘期间 / 刚写完：跳过外部变更检测，避免读到半截旧文整页重渲把勾选冲掉 */
+  let selfWriting = false;
+  let ignoreExternalUntil = 0;
+
+  function sameMdText(a, b) {
+    const MP = window.DevToolsMdmPure;
+    if (MP && typeof MP.normalizeMdText === "function") {
+      return MP.normalizeMdText(a) === MP.normalizeMdText(b);
+    }
+    return String(a ?? "").replace(/\r\n/g, "\n") === String(b ?? "").replace(/\r\n/g, "\n");
+  }
+
+  function markSelfWrite(ms) {
+    ignoreExternalUntil = Math.max(ignoreExternalUntil, Date.now() + (Number(ms) || 4000));
+  }
+
+  function shouldIgnoreExternal() {
+    return selfWriting || Date.now() < ignoreExternalUntil;
+  }
+
+  function getScrollY() {
+    const el = document.scrollingElement || document.documentElement;
+    return el ? el.scrollTop : window.scrollY || 0;
+  }
+
+  function setScrollY(y) {
+    const top = Math.max(0, Number(y) || 0);
+    const el = document.scrollingElement || document.documentElement;
+    if (el) el.scrollTop = top;
+    try {
+      window.scrollTo(0, top);
+    } catch (_) {}
+  }
 
   const isFreshLaunch = (() => {
     try {
@@ -420,15 +453,18 @@
     if (!handle?.createWritable) throw new Error("当前浏览器不支持写回文件");
     const ok = await ensureHandlePermission(handle, "readwrite");
     if (!ok) throw new Error("未获得写文件权限，请重新打开该文件");
+    // 写盘前先抬高忽略窗，防止 focus/轮询在 createWritable 半截时读到旧文去 openText
+    markSelfWrite(8000);
     const w = await handle.createWritable();
     await w.write(String(text ?? ""));
     await w.close();
     try {
       const f = await handle.getFile();
-      source.fileMtime = f.lastModified || Date.now();
+      source.fileMtime = Math.max(source.fileMtime || 0, f.lastModified || 0, Date.now());
     } catch (_) {
       source.fileMtime = Date.now();
     }
+    markSelfWrite(4000);
   }
 
   async function writeTextToMdmFile(fileName, text) {
@@ -440,29 +476,49 @@
     await writeTextToHandle(fh, text);
   }
 
-  async function toggleTaskInCurrentDoc(index) {
+  /**
+   * @param {number} index
+   * @param {boolean} [wantChecked] 与 DOM 乐观状态对齐；缺省则翻转
+   */
+  async function toggleTaskInCurrentDoc(index, wantChecked) {
     const MP = window.DevToolsMdmPure;
-    const flip =
-      MP && typeof MP.toggleMarkdownTask === "function"
+    if (!MP || typeof MP.setMarkdownTask !== "function") {
+      toast("任务切换模块未加载");
+      return false;
+    }
+    let nextChecked = wantChecked;
+    if (typeof nextChecked !== "boolean") {
+      const flipped = typeof MP.toggleMarkdownTask === "function"
         ? MP.toggleMarkdownTask(source.watchText || "", index)
         : null;
-    if (!flip) {
+      if (!flipped) {
+        toast("未找到对应任务项（可能在代码块内）");
+        return false;
+      }
+      nextChecked = flipped.checked;
+    }
+    const set = MP.setMarkdownTask(source.watchText || "", index, nextChecked);
+    if (!set) {
       toast("未找到对应任务项（可能在代码块内）");
       return false;
     }
-    source.watchText = flip.text;
+    if (!set.changed) return true;
+    // 先更新内存正文；写盘期间禁止外部重载用旧文冲掉勾选
+    source.watchText = set.text;
+    selfWriting = true;
+    markSelfWrite(8000);
     try {
       if (source.kind === "handle" && source.handle) {
-        await writeTextToHandle(source.handle, flip.text);
+        await writeTextToHandle(source.handle, set.text);
       } else if (source.kind === "mdm" && source.fileName) {
-        // 库文件可能带 front-matter：优先读全文件再切换
-        let full = flip.text;
+        // 库文件可能带 front-matter：按同一目标状态写全文件，勿对已翻转内存再 toggle
+        let full = set.text;
         try {
           const blob = await readAssetFromMdm(source.fileName);
           if (blob) {
             const disk = await blob.text();
-            const diskFlip = MP.toggleMarkdownTask(disk, index);
-            if (diskFlip) full = diskFlip.text;
+            const diskSet = MP.setMarkdownTask(disk, index, nextChecked);
+            if (diskSet) full = diskSet.text;
           }
         } catch (_) {}
         await writeTextToMdmFile(source.fileName, full);
@@ -482,11 +538,15 @@
         } catch (_) {}
       }
       schedulePersistSession();
+      markSelfWrite(4000);
+      // 不 openText / 不重渲：DOM 已乐观更新
       return true;
     } catch (err) {
       toast(`任务状态已切换显示，写回失败：${err?.message || err}`);
       schedulePersistSession();
       return true; // 显示已改；不回滚勾选
+    } finally {
+      selfWriting = false;
     }
   }
 
@@ -503,21 +563,25 @@
   }
 
   async function checkExternalChange() {
-    if (!hasDoc || applyingLive) return;
+    if (!hasDoc || applyingLive || shouldIgnoreExternal()) return;
     if (source.kind === "handle" && source.handle) {
       try {
         const f = await source.handle.getFile();
         const mt = f.lastModified || 0;
         if (!source.fileMtime || mt <= source.fileMtime + 1500) return;
         const text = await f.text();
-        if (text === source.watchText) {
-          source.fileMtime = mt;
+        if (sameMdText(text, source.watchText)) {
+          source.fileMtime = Math.max(source.fileMtime || 0, mt);
+          return;
+        }
+        if (shouldIgnoreExternal()) {
+          source.fileMtime = Math.max(source.fileMtime || 0, mt);
           return;
         }
         applyingLive = true;
         source.fileMtime = mt;
         source.watchText = text;
-        await openText(text, f.name || currentName, { keepSource: true });
+        await openText(text, f.name || currentName, { keepSource: true, preserveScroll: true });
         toast("检测到外部修改，已重新加载");
       } catch (_) {
         /* 权限收回 / 文件删除：静默 */
@@ -532,7 +596,7 @@
   }
 
   function tryApplyLiveFromStore() {
-    if (!source.mdmId || applyingLive) return false;
+    if (!source.mdmId || applyingLive || shouldIgnoreExternal()) return false;
     let raw = "";
     try {
       raw = localStorage.getItem(LIVE_KEY) || "";
@@ -545,17 +609,19 @@
       if (!data || String(data.id || "") !== source.mdmId) return false;
       const mt = Number(data.fileMtime) || Number(data.t) || 0;
       const text = String(data.text ?? "");
-      if (mt && source.fileMtime && mt <= source.fileMtime + 1500 && text === source.watchText) {
+      // 正文相同（含自写回 echo）：只同步 mtime，绝不整页重渲
+      if (sameMdText(text, source.watchText)) {
+        if (mt) source.fileMtime = Math.max(source.fileMtime || 0, mt);
         return false;
       }
-      if (text === source.watchText && (!mt || mt <= source.fileMtime + 1500)) return false;
+      if (shouldIgnoreExternal()) return false;
       applyingLive = true;
       source.fileMtime = mt || Date.now();
       source.watchText = text;
       const name = data.title
         ? `${String(data.title).replace(/\.(md|markdown|txt)$/i, "")}.md`
         : data.fileName || currentName || "from-mdm.md";
-      void openText(text, name, { keepSource: true }).finally(() => {
+      void openText(text, name, { keepSource: true, preserveScroll: true }).finally(() => {
         applyingLive = false;
       });
       toast("检测到外部修改，已重新加载");
@@ -740,7 +806,7 @@
       outline: outlineBody,
       toast,
       resolveAsset: (rel) => resolveAssetBlob(rel),
-      onTaskToggle: (index) => toggleTaskInCurrentDoc(index),
+      onTaskToggle: (index, want) => toggleTaskInCurrentDoc(index, want),
     });
     await engine.ready();
     return engine;
@@ -759,11 +825,17 @@
     document.title = `${currentName} · MD 阅读`;
     if (titleEl) titleEl.textContent = currentName.replace(/\.(md|markdown|txt)$/i, "") || currentName;
     showDocUi(true);
+    const keepScroll = Boolean(opts.preserveScroll);
+    const y = keepScroll ? getScrollY() : 0;
     try {
       const eng = await ensureEngine();
       eng.setResolveAsset?.((rel) => resolveAssetBlob(rel));
-      eng.setOnTaskToggle?.((index) => toggleTaskInCurrentDoc(index));
+      eng.setOnTaskToggle?.((index, want) => toggleTaskInCurrentDoc(index, want));
       await eng.render(src);
+      if (keepScroll) {
+        setScrollY(y);
+        requestAnimationFrame(() => setScrollY(y));
+      }
       if (!opts.skipPersist) schedulePersistSession();
     } catch (err) {
       setError(err?.message || String(err));

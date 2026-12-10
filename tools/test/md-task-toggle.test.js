@@ -27,6 +27,22 @@ t("toggleMarkdownTask 基本切换", () => {
   assert.ok(b.text.includes("- [ ] two"));
 });
 
+t("setMarkdownTask 绝对设置且可 no-op", () => {
+  const src = "- [ ] a\n- [x] b\n";
+  const same = P.setMarkdownTask(src, 1, true);
+  assert.ok(same);
+  assert.strictEqual(same.changed, false);
+  assert.strictEqual(same.text, src);
+  const set = P.setMarkdownTask(src, 0, true);
+  assert.ok(set.changed);
+  assert.ok(set.text.includes("- [x] a"));
+});
+
+t("normalizeMdText 统一换行", () => {
+  assert.strictEqual(P.normalizeMdText("a\r\nb\r\n"), "a\nb\n");
+  assert.strictEqual(P.normalizeMdText("\uFEFFx"), "x");
+});
+
 t("toggleMarkdownTask 跳过 fenced 代码块里的伪任务", () => {
   const src = "```\n- [ ] fake\n```\n\n- [ ] real\n";
   const r = P.toggleMarkdownTask(src, 0);
@@ -42,6 +58,15 @@ t("mdm / mdread 使用 toggleMarkdownTask 且即时反馈", () => {
   assert.ok(preview.includes("mdm-task-cb"));
   assert.ok(!/cb\.disabled\s*=\s*true/.test(preview));
   assert.ok(app.includes("toggleTaskInCurrentDoc"));
+});
+
+t("mdread：自写回跳过外部重载 + 重渲保滚动", () => {
+  assert.ok(app.includes("shouldIgnoreExternal") || app.includes("ignoreExternalUntil"));
+  assert.ok(app.includes("selfWriting"));
+  assert.ok(app.includes("sameMdText"));
+  assert.ok(app.includes("preserveScroll"));
+  assert.ok(app.includes("setScrollY") || app.includes("getScrollY"));
+  assert.ok(app.includes("setMarkdownTask"));
 });
 
 t("MDM 粘贴忽略搜框 / cm-panel", () => {

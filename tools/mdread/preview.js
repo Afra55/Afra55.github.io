@@ -145,11 +145,14 @@
       node.nodeValue = node.nodeValue.slice(m[0].length);
       const cb = document.createElement("input");
       cb.type = "checkbox";
-      cb.checked = m[1].toLowerCase() === "x";
+      const checked = m[1].toLowerCase() === "x";
+      cb.checked = checked;
+      cb.setAttribute("aria-checked", checked ? "true" : "false");
       cb.className = "mdm-task-cb";
       cb.title = "点击切换完成状态";
       holder.insertBefore(cb, holder.firstChild);
       li.classList.add("mdm-task");
+      li.classList.toggle("is-checked", checked);
     });
   }
 
@@ -716,14 +719,22 @@
       const cb = e.target.closest?.("input.mdm-task-cb");
       if (cb && root.contains(cb)) {
         e.preventDefault();
+        e.stopPropagation();
         const all = [...root.querySelectorAll("input.mdm-task-cb")];
         const n = all.indexOf(cb);
         if (n < 0) return;
         const want = !cb.checked;
         cb.checked = want; // 先立刻反馈；写盘失败再回滚
+        cb.setAttribute("aria-checked", want ? "true" : "false");
+        const li = cb.closest("li.mdm-task");
+        if (li) li.classList.toggle("is-checked", want);
         if (!onTaskToggle) return;
         void Promise.resolve(onTaskToggle(n, want)).then((ok) => {
-          if (ok === false) cb.checked = !want;
+          if (ok === false) {
+            cb.checked = !want;
+            cb.setAttribute("aria-checked", !want ? "true" : "false");
+            if (li) li.classList.toggle("is-checked", !want);
+          }
         });
         return;
       }

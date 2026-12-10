@@ -652,6 +652,9 @@ body.theme-modal-open { overflow: hidden; }
 .preview a { color: var(--accent); }
 .markdown-body { color: var(--ink); }
 .preview .mdm-task { list-style: none; margin-left: -1.1em; }
+.preview .mdm-task.is-checked { opacity: 0.82; }
+.preview .mdm-task.is-checked > p,
+.preview .mdm-task.is-checked { text-decoration: none; }
 .preview .mdm-task-cb { margin-right: 0.4em; vertical-align: middle; }
 .preview .katex-display { overflow-x: auto; overflow-y: hidden; }
 
