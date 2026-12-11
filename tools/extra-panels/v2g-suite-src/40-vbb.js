@@ -6495,6 +6495,7 @@
                 srcFps: singleSrcFps || Number(encoded.srcFps) || 0,
                 fileBytes: singleMeta.fileBytes,
                 qualityFirst: singleMeta.qualityFirst,
+                speed: vbbSpeedFactorForSpan(r.span),
               }),
               "blackbox"
             );
@@ -7721,6 +7722,7 @@
                       srcFps: itemMeta.srcFps || Number(encoded.srcFps) || 0,
                       fileBytes: itemMeta.fileBytes,
                       qualityFirst: itemMeta.qualityFirst,
+                      speed: vbbSpeedFactorForSpan(prepared.span),
                     }),
                     "blackbox"
                   );
@@ -8050,6 +8052,7 @@
                   srcFps: singleMeta.srcFps || Number(encoded.srcFps) || 0,
                   fileBytes: singleMeta.fileBytes,
                   qualityFirst: singleMeta.qualityFirst,
+                  speed: vbbSpeedFactorForSpan(prepared.span),
                 }),
                 "blackbox"
               );
@@ -8531,6 +8534,7 @@
                 srcFps: execSrcFps || Number(encoded.srcFps) || 0,
                 fileBytes: execMeta.fileBytes,
                 qualityFirst: execMeta.qualityFirst,
+                speed: vbbSpeedFactorForSpan(r.span),
               });
               saveVbbSpanScheme(r.span, seedSnap, usedFallback ? "blackbox" : activeEncode);
               setVbbClipJob(i, {

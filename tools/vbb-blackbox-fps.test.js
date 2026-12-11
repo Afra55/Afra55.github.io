@@ -264,7 +264,7 @@ assert(
     assert(fns.blackboxDisplayFps({ fps: 24, playbackFps: 25 }) === 24, "展示跟阶梯目标而不是厘秒 25");
     assert(fns.formatBlackboxFpsLabel({ playbackFps: 14.3 }) === "14.3FPS", "没有目标 fps 才用有效播放");
   }
-  assert(/VBB_FEATURE_SCHEME_VER\s*=\s*3/.test(src), "改 seed 特征策略须 bump 缓存版本");
+  assert(/VBB_FEATURE_SCHEME_VER\s*=\s*4/.test(src), "改 seed 特征策略须 bump 缓存版本");
   assert(/vbbSeedFitsMeta|vbbSchemeSizeBucket|vbbSrcFpsBucket/.test(src), "沿用须校验分辨率/帧率");
   assert(/devtools-vbb-scheme/.test(src), "撞档须走 IndexedDB");
   assert(/adjustVbbSeedForQuality/.test(src), "先撞档再按画质调档");

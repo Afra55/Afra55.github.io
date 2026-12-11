@@ -3648,8 +3648,9 @@
   
       /**
        * 统一特征库（同步内存 + IndexedDB；旧 localStorage 仅迁移一次）：
-       * 键 = 时长桶 + 有效分辨率 + 源帧率（不含加速/画质/体积）。
-       * 先撞档，再按画质开关微调 fps；v3 起旧键形不直接命中，导入时折成新键。
+       * 键 = 成片时长桶 + 有效分辨率 + 源帧率（不含加速/画质/体积）。
+       * 成片时长 = 剪辑 keep ÷ 压缩倍速。都压到约 30 秒时，同源不同剪辑落在同一档。
+       * 先撞档，再按画质开关微调 fps；v4 起 v3 的 keep 时长桶不直接命中，导入时按 speed 折成成片时长。
        */
       const VBB_FEATURE_SCHEME_KEY = "devtools-vbb-feature-scheme-v1";
       const VBB_FEATURE_SCHEME_IDB_NAME = "devtools-vbb-scheme";
@@ -3657,8 +3658,8 @@
       const VBB_FEATURE_SCHEME_IDB_VER = 1;
       /** 无硬上限：撞档库持续增长；仅配额满时按 at 旧→新腾出 */
       const VBB_FEATURE_SCHEME_QUOTA_DROP = 16;
-      /** 特征键/匹配算法变更时递增；旧 span-scheme-v1 与低 ver 一律不命中 */
-      const VBB_FEATURE_SCHEME_VER = 3;
+      /** 特征键算法变更时递增。v4：时长桶从 keep 改为成片秒；低 ver 不直接命中 */
+      const VBB_FEATURE_SCHEME_VER = 4;
       /** 同轮即时命中 */
       const vbbFeatureSchemeMem = new Map();
       /** 同步真源（水合后与 IDB 对齐）；编码路径只读这里 */
@@ -3718,12 +3719,21 @@
       }
 
       /**
-       * 特征键：时长桶 + 有效分辨率 + 帧率（加速/画质不进键；时长按源片准备段）。
+       * 成片秒：keep ÷ 计划倍速。未加速时就是 keep。
+       * 未封顶压到目标 T 时，结果就是 T，与剪辑 keep 长短无关。
+       */
+      function vbbSchemeEffSpan(span, speed = 1) {
+        const s = Math.max(0, Number(span) || 0);
+        const sp = Math.max(1, Number(speed) || 1);
+        return s > 0 ? s / sp : 0;
+      }
+
+      /**
+       * 特征键：成片时长桶 + 有效分辨率 + 帧率（加速/画质不进键；加速已折进成片时长）。
        * 缺分辨率/帧率返回 ""（禁止只按时长误沿用）。
        */
       function vbbSpanSchemeKey(span, speed = 1, meta = null) {
-        void speed;
-        const spanB = vbbSpanBucket(span);
+        const spanB = vbbSpanBucket(vbbSchemeEffSpan(span, speed));
         const dims = vbbFeatureDims(meta);
         const size = vbbSchemeSizeBucket(dims.w, dims.h);
         const fpsB = vbbSrcFpsBucket(meta?.srcFps);
@@ -3731,7 +3741,7 @@
         return `${spanB}#${size}|${fpsB}`;
       }
 
-      /** 把旧键（含 @x加速 / 体积档 / qf|bb）折成 v3 键 */
+      /** 把旧键（含 @x加速 / 体积档 / qf|bb）折成当前键形（还不改时长语义） */
       function vbbCanonicalSchemeKey(key) {
         let k = String(key || "").trim();
         if (!k) return "";
@@ -3739,6 +3749,23 @@
         k = k.replace(/\|(?:qf|bb)$/i, "");
         k = k.replace(/\|(?:0-5|5-15|15-40|40-100|100\+)$/i, "");
         return k;
+      }
+
+      /**
+       * v3 的时长桶是 keep，不是成片秒。speed>1 时用 keep桶/speed 折成成片桶。
+       * 当前 ver 与 v1/v2 只做形状规范化（v2 的 @x 当时就被剥掉，不当成片秒）。
+       */
+      function vbbMigrateSchemeKey(key, raw) {
+        const canon = vbbCanonicalSchemeKey(key);
+        if (!canon) return "";
+        if (Number(raw?.ver) !== 3) return canon;
+        const speed = Math.max(1, Number(raw?.speed) || 1);
+        if (!(speed > 1.001)) return canon;
+        const m = canon.match(/^(\d+(?:\.\d+)?)#(.+)$/);
+        if (!m) return canon;
+        const keepBucket = Number(m[1]);
+        if (!(keepBucket > 0)) return canon;
+        return `${vbbSpanBucket(keepBucket / speed)}#${m[2]}`;
       }
 
       /** 内存 / 持久条目与当前片是否够像（不比加速、不比画质开关） */
@@ -3940,7 +3967,7 @@
       }
 
       function vbbMergeSchemeEntryInto(map, key, raw) {
-        const canon = vbbCanonicalSchemeKey(key);
+        const canon = vbbMigrateSchemeKey(key, raw);
         if (!canon) return false;
         const entry = normalizeVbbFeatureSchemeEntry(raw, { acceptLegacyVer: true });
         if (!entry) return false;
@@ -4066,7 +4093,7 @@
 
       /**
        * 规范化导入条目；缺字段则丢弃。
-       * acceptLegacyVer：迁移/导入时收 ver 2（及带完整字段的 ver1），落盘一律 ver 3。
+       * acceptLegacyVer：迁移/导入时收 ver 1–3，落盘一律当前 ver。
        */
       function normalizeVbbFeatureSchemeEntry(raw, opts = {}) {
         if (!raw || !(Number(raw.fps) > 0)) return null;
@@ -4074,7 +4101,7 @@
         const acceptLegacy = Boolean(opts.acceptLegacyVer);
         if (ver === VBB_FEATURE_SCHEME_VER) {
           /* ok */
-        } else if (acceptLegacy && (ver === 2 || ver === 1)) {
+        } else if (acceptLegacy && (ver === 1 || ver === 2 || ver === 3)) {
           /* migrate */
         } else {
           return null;
@@ -4108,7 +4135,7 @@
 
       /**
        * 合并他人/本机备份的撞档库：同键保留 at 更新者；本地更新则不动。
-       * 旧键自动折成 v3；返回 { added, updated, skipped, total }。
+       * 旧键自动折成当前 ver（v3 的 keep 桶按 speed 折成成片时长）；返回 { added, updated, skipped, total }。
        */
       function mergeVbbFeatureSchemes(incoming) {
         /** @type {Record<string, any>} */
@@ -4123,7 +4150,7 @@
             skipped += 1;
             continue;
           }
-          const canon = vbbCanonicalSchemeKey(k);
+          const canon = vbbMigrateSchemeKey(k, raw);
           const entry = normalizeVbbFeatureSchemeEntry(raw, { acceptLegacyVer: true });
           if (!canon || !entry) {
             skipped += 1;
@@ -4190,6 +4217,7 @@
           fileBytes: Number(seed.fileBytes) || 0,
           qualityFirst: Boolean(seed.qualityFirst),
         };
+        // span 是剪辑 keep；speed 必须是这条 keep 的计划倍速（调用方传入）。键里用的是成片秒。
         const speed = Math.max(1, Number(seed.speed) || 1);
         const key = vbbSpanSchemeKey(span, speed, meta);
         if (!key) return;
@@ -4242,7 +4270,11 @@
           maxW: Math.max(64, Number(encoded.maxW || extras.usedWidth || encoded.outW) || V2G_BLACKBOX_BASE_W),
           compressRounds: Number(encoded.compressRounds) || 0,
           usedFallback: Boolean(extras.usedFallback),
-          speed: Math.max(1, Number(encoded.speed) || 1),
+          // 撞档键用计划倍速（相对这条 keep）。倍速物化后成片 speed 可能是 1，调用方应传 extras.speed。
+          speed: Math.max(
+            1,
+            Number(extras.speed) > 0 ? Number(extras.speed) : Number(encoded.speed) || 1
+          ),
           srcW,
           srcH,
           effW,
