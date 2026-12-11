@@ -3343,6 +3343,36 @@
       }
 
       /**
+       * 沿用命中且这一枪仍超限：只保留 ≤ 已试 fps 的阶梯。
+       * cursor 只约束这一档：宽不超过已试宽，同宽从下一档画质起。
+       * 更低 fps 仍走自己的让渡，但不会回到更高 fps。未命中不要调用。
+       */
+      function blackboxSeedOverContinue(fpsList, tried) {
+        const list = (Array.isArray(fpsList) ? fpsList : [])
+          .map((f) => Number(f) || 0)
+          .filter((f) => f > 0);
+        const fps = Number(tried?.fps) || 0;
+        const maxW = Number(tried?.maxW) || 0;
+        const quality = Number(tried?.quality) > 0 ? Number(tried.quality) : V2G_BLACKBOX_QUALITY;
+        if (!list.length || !(fps > 0)) return { fpsList: list, cursor: null };
+        const kept = list.filter((f) => f <= fps + 0.05);
+        const walk = kept.length ? kept : [list[list.length - 1]];
+        const ladder = V2G_BLACKBOX_QUALITY_LADDER;
+        let qi = 0;
+        for (let i = 0; i < ladder.length; i++) {
+          if (ladder[i] <= quality + 0.01) qi = i;
+        }
+        return {
+          fpsList: walk,
+          cursor: {
+            fps: walk[0],
+            maxW: maxW > 0 ? maxW : V2G_BLACKBOX_BASE_W,
+            nextQi: qi + 1,
+          },
+        };
+      }
+
+      /**
        * 黑盒帧率阶梯：按片源选档，15 必含。
        * - ≈24fps 电影：24 → 15 → 12（15 必试，不从 24 直接跳 12）
        * - ≈25fps 屏录：25 → 15 → 12.5
@@ -5494,6 +5524,8 @@
         };
   
         const seed = clipOpts.seed;
+        /** 沿用命中但超限：记下这一枪落地后的 fps/宽/画质，从下一档继续 */
+        let seedOverShot = null;
         if (seed?.fps) {
           const fps = Number(seed.fps) || 15;
           const isLastFps = fpsList[fpsList.length - 1] === fps;
@@ -5552,10 +5584,15 @@
             }
             return finished;
           }
-          // 420 仍超限 → 走完整探测（降质/降帧），勿从历史宽往下啃。此时不得称「沿用」。
-          onProgress(0.08, `方案超限 · 完整阶梯`);
+          // 这一枪（含无损收窄）仍超限：从落地 fps/宽/画质的下一档继续，不从阶梯最高帧重开。
+          // 此时不得称「沿用」——seedDelivered 只留给预算内的原档。
+          const overFps = Number(candidate.fps) || fps;
+          const overW = Number(candidate.maxW) || Number(candidate.outW) || width;
+          const overQ = blackboxLadderQuality(candidate);
+          seedOverShot = { fps: overFps, maxW: overW, quality: overQ, enc: candidate };
+          onProgress(0.08, `沿用后超限 · 继续降档`);
           vbbLog(
-            `[vbb-phase] seed ${fps}fps@${width} 仍超限 ${formatKb(candidate.blob.size)} → 完整阶梯`
+            `[vbb-phase] seed ${overFps}fps@${overW} q${overQ} 仍超限 ${formatKb(candidate.blob.size)} → 从该档继续降（不回阶梯起点）`
           );
         }
   
@@ -5723,6 +5760,21 @@
             }
           }
           if (!widthSteps.length) widthSteps.push(hardW);
+          const resumeHere =
+            fitOpts.resume && Math.abs(Number(fitOpts.resume.fps) - Number(fps)) < 0.2
+              ? fitOpts.resume
+              : null;
+          if (resumeHere && Number(resumeHere.maxW) > 0) {
+            const capped = widthSteps.filter((w) => w <= Number(resumeHere.maxW) + 1);
+            if (capped.length) {
+              widthSteps.length = 0;
+              for (const w of capped) widthSteps.push(w);
+            }
+          }
+          const qiFromResume = (w, passFrom) => {
+            if (!resumeHere || Math.abs(Number(w) - Number(resumeHere.maxW)) > 1.5) return passFrom;
+            return Math.max(passFrom, Number(resumeHere.nextQi) || 0);
+          };
           const lastOverRatio = () =>
             (Number(tried[tried.length - 1]?.blob?.size) || 0) / V2G_BLACKBOX_MAX_BYTES;
           const tryQualities = async (w, qiFrom, qiTo) => {
@@ -5787,7 +5839,9 @@
           const w0 = widthSteps[0];
           const qKeep = V2G_BLACKBOX_QUALITY_LADDER[keepMaxQi];
           const conc = blackboxSingleTaskEncodeConcurrency();
-          if (!belowKeepOnly && conc >= 2 && keepMaxQi >= 1) {
+          const resumeSameStart =
+            resumeHere && Math.abs(Number(w0) - Number(resumeHere.maxW)) < 1.5;
+          if (!resumeSameStart && !belowKeepOnly && conc >= 2 && keepMaxQi >= 1) {
             vbbLog(
               `[vbb-phase] 单任务并行试档 conc=2 · ${fps}fps ${w0}px q${V2G_BLACKBOX_QUALITY}+q${qKeep}`
             );
@@ -5840,13 +5894,20 @@
             );
             let hit = null;
             if (belowKeepOnly) {
-              hit = await tryQualities(w, keepMaxQi + 1, V2G_BLACKBOX_QUALITY_LADDER.length - 1);
+              const qFrom = qiFromResume(w, keepMaxQi + 1);
+              const qTo = V2G_BLACKBOX_QUALITY_LADDER.length - 1;
+              if (qFrom <= qTo) hit = await tryQualities(w, qFrom, qTo);
             } else {
-              hit = await tryQualities(w, 0, keepMaxQi);
-              if (!hit && shortKeepQ) hit = await squeezeKeepQ(fps, w);
+              const qFrom = qiFromResume(w, 0);
+              if (qFrom <= keepMaxQi) hit = await tryQualities(w, qFrom, keepMaxQi);
+              if (!hit && shortKeepQ && !(resumeHere && Math.abs(w - Number(resumeHere.maxW)) < 1.5)) {
+                hit = await squeezeKeepQ(fps, w);
+              }
               // 默认长片保帧：仅 420 允许 q<80。底档（12/12.5）不得在 420 先降质，须先缩到 380。
               if (!hit && allowBelowKeepQ && !shortKeepQ && !isFloorFps && wi === 0) {
-                hit = await tryQualities(w, keepMaxQi + 1, V2G_BLACKBOX_QUALITY_LADDER.length - 1);
+                const deepFrom = qiFromResume(w, keepMaxQi + 1);
+                const deepTo = V2G_BLACKBOX_QUALITY_LADDER.length - 1;
+                if (deepFrom <= deepTo) hit = await tryQualities(w, deepFrom, deepTo);
               }
             }
             lastWTried = w;
@@ -5855,7 +5916,9 @@
           if (isFloorFps && allowBelowKeepQ) {
             const wLast = widthSteps[widthSteps.length - 1];
             vbbLog(`[vbb-phase] ${fps}fps 帧率底线 · ${wLast}px 允许画质<80`);
-            const deep = await tryQualities(wLast, keepMaxQi + 1, V2G_BLACKBOX_QUALITY_LADDER.length - 1);
+            const deepFrom = qiFromResume(wLast, keepMaxQi + 1);
+            const deepTo = V2G_BLACKBOX_QUALITY_LADDER.length - 1;
+            const deep = deepFrom <= deepTo ? await tryQualities(wLast, deepFrom, deepTo) : null;
             if (deep) return deep;
             const deepLast = tried
               .filter((t) => Math.abs((Number(t.fps) || 0) - fps) < 0.01)
@@ -5877,14 +5940,33 @@
         let chosen = null;
         await probeNativeGifski();
         const shortKeepQPick = blackboxKeepQualityUntilFloor(effSpanForPick, qualityFirst);
+        const cont = seedOverShot ? blackboxSeedOverContinue(fpsList, seedOverShot) : null;
+        const walkFps = cont?.fpsList?.length ? cont.fpsList : fpsList;
+        if (cont?.cursor && seedOverShot?.enc?.blob) {
+          tried.push(seedOverShot.enc);
+          const qStored = blackboxLadderQuality(seedOverShot.enc);
+          const qq = qStored > 1 ? qStored : V2G_BLACKBOX_QUALITY;
+          const cacheKey = `${Number(cont.cursor.fps)}|${Number(cont.cursor.maxW)}|${qq}`;
+          if (!trialCache.has(cacheKey)) {
+            trialCache.set(cacheKey, {
+              ...seedOverShot.enc,
+              fps: cont.cursor.fps,
+              maxW: cont.cursor.maxW,
+              quality: qStored,
+            });
+          }
+        }
         vbbLog(
-          `[vbb-phase] 决策 fpsList=${JSON.stringify(fpsList)} srcFps=${srcFps} srcW=${srcW} floorW=${floorW} span=${effSpanForPick.toFixed(1)}s · ${
+          `[vbb-phase] 决策 fpsList=${JSON.stringify(walkFps)} srcFps=${srcFps} srcW=${srcW} floorW=${floorW} span=${effSpanForPick.toFixed(1)}s · ${
             blackboxIsMovieLike(srcFps) ? "电影向" : "屏录向"
           } · ${currentMediaPerf().label} · ${
             qualityFirst ? "画质优先守80" : shortKeepQPick ? "短片守80掉帧" : "长片保帧可<80"
-          }`
+          }${cont ? ` · 沿用超限后续（不从 ${fpsList[0]}fps 重开）` : ""}`
         );
+        const resumeFor = (fps) =>
+          cont?.cursor && Math.abs(Number(fps) - Number(cont.cursor.fps)) < 0.2 ? cont.cursor : null;
         const skipFps = (fps) => {
+          if (resumeFor(fps)) return false;
           if (blackboxShouldSkipHighFpsByDuration(fps, effSpanForPick, srcFps)) {
             vbbLog(
               `[vbb-phase] 跳过 ${fps}fps：时长×帧≈${Math.round(effSpanForPick * fps)} 超长片穷举门槛（15 仍试）`
@@ -5905,9 +5987,13 @@
           return false;
         };
         // 整除档从高到低：守80时每档 420→380 @≥80；默认长片 420 可降质。未试完底档≥80 不得选 q<80。
-        for (const fps of fpsList) {
+        // 沿用超限时 walkFps 已去掉更高帧，同档从下一档画质/更窄宽继续。
+        for (const fps of walkFps) {
           if (skipFps(fps)) continue;
-          const c = await fitFps(fps, { allowBelowKeepQ: !shortKeepQPick });
+          const c = await fitFps(fps, {
+            allowBelowKeepQ: !shortKeepQPick,
+            resume: resumeFor(fps),
+          });
           if (c) {
             chosen = { enc: c, fps };
             break;
@@ -5917,9 +6003,13 @@
           vbbLog(
             `[vbb-phase] 底档≥80仍超 10MB → 允许<80，优先更高帧（勿无意义降到12.5仍70）`
           );
-          for (const fps of fpsList) {
-            if (blackboxShouldSkipHighFpsByDuration(fps, effSpanForPick, srcFps)) continue;
-            const c = await fitFps(fps, { allowBelowKeepQ: true, belowKeepOnly: true });
+          for (const fps of walkFps) {
+            if (!resumeFor(fps) && blackboxShouldSkipHighFpsByDuration(fps, effSpanForPick, srcFps)) continue;
+            const c = await fitFps(fps, {
+              allowBelowKeepQ: true,
+              belowKeepOnly: true,
+              resume: resumeFor(fps),
+            });
             if (c) {
               chosen = {
                 enc: {

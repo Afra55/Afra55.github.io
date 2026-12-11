@@ -3305,6 +3305,7 @@
           if (q) bits.push(`画质${q[1]}`);
           return bits.join(" · ");
         }
+        if (/沿用后超限/.test(t)) return "②试档 · 继续降档";
         if (/完整阶梯/.test(t)) return "②试档";
         if (/^沿用帧率/.test(t) || /^沿用方案/.test(t)) return `②沿用方案`;
         if ((m = t.match(/^沿用后超限降宽\s*·\s*(\d+)/i))) return `②方案超限 · 降宽${m[1]}`;
@@ -3417,7 +3418,7 @@
         return line || (pct != null ? `${pct}%` : "");
       }
   
-      /** 进度「沿用」只代表还在走 seed；编码器报完整阶梯后关掉 */
+      /** 进度「沿用」只代表还在走原档；超限续降或完整阶梯后关掉 */
       function vbbTrackSeedReuse(fromCache) {
         let on = Boolean(fromCache);
         return {
@@ -3425,7 +3426,7 @@
             return on;
           },
           see(text) {
-            if (/完整阶梯/.test(String(text || ""))) on = false;
+            if (/完整阶梯|继续降档/.test(String(text || ""))) on = false;
             return on;
           },
         };
