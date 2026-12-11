@@ -480,9 +480,13 @@ function almost(a, b, eps = 1e-6) {
     if (ew >= 16 && eh >= 16) return { w: ew, h: eh };
     return { w: Number(meta?.srcW) || 0, h: Number(meta?.srcH) || 0 };
   }
+  function vbbSchemeEffSpan(span, speed = 1) {
+    const s = Math.max(0, Number(span) || 0);
+    const sp = Math.max(1, Number(speed) || 1);
+    return s > 0 ? s / sp : 0;
+  }
   function vbbSpanSchemeKey(span, speed = 1, meta = null) {
-    void speed;
-    const spanB = vbbSpanBucket(span);
+    const spanB = vbbSpanBucket(vbbSchemeEffSpan(span, speed));
     const dims = vbbFeatureDims(meta);
     const size = vbbSchemeSizeBucket(dims.w, dims.h);
     const fpsB = vbbSrcFpsBucket(meta?.srcFps);
@@ -544,7 +548,16 @@ function almost(a, b, eps = 1e-6) {
     vbbSpanSchemeKey(12, 1, metaCrop) === "12.0#800x440|25",
     "有效分辨率优先于源尺寸"
   );
-  assert(vbbSpanSchemeKey(40, 2, metaA) === "40.0#880x600|25", "加速不进键，只按时长桶");
+  assert(vbbSpanSchemeKey(40, 2, metaA) === "20.0#880x600|25", "倍速折进成片时长桶");
+  assert(
+    vbbSpanSchemeKey(90, 3, metaA) === vbbSpanSchemeKey(48, 1.6, metaA) &&
+      vbbSpanSchemeKey(90, 3, metaA) === "30.0#880x600|25",
+    "不同 keep 压到同一成片秒数共用一档"
+  );
+  assert(
+    vbbSpanSchemeKey(90, 3, metaA) !== vbbSpanSchemeKey(90, 6, metaA),
+    "同一 keep、成片目标不同不得共用"
+  );
   assert(vbbSeedFitsMeta({ fps: 15, ...metaA }, metaA), "same meta fits");
   assert(!vbbSeedFitsMeta({ fps: 15, ...metaA }, metaB), "diff size must not fit");
   assert(!vbbSeedFitsMeta({ fps: 15, ...metaA }, metaC), "diff fps must not fit");

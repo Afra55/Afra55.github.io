@@ -157,7 +157,7 @@ edit 有时间编辑？（vbbEditNeedsExport）
 
 | 撞档（scheme） | 对齐（本文） |
 |----------------|--------------|
-| 键：时长 + 分辨率 + 源帧率（VER≥3） | keep / timeline / frameRaw |
+| 键：成片时长桶（keep÷倍速，约 0.5s）+ 分辨率 + 源帧率（VER≥4） | keep / timeline / frameRaw |
 | 命中后可按画质微调 **一档 fps** | materialize / exportedEdit |
 | IndexedDB `devtools-vbb-scheme` | 不读写撞档 |
 | 只影响试档起点（fps；手机可再试一枪夹紧的缓存宽，超了退回 420） | 超限仍走完整阶梯 |

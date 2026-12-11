@@ -66,7 +66,7 @@ function loadSchemeApi() {
 
 function sampleEntry(over = {}) {
   return {
-    ver: 3,
+    ver: 4,
     fps: 12,
     maxW: 480,
     compressRounds: 1,
@@ -93,7 +93,7 @@ t("源码含导出/合并撞档与备份 payload v2 + IndexedDB", () => {
   assert.ok(shared.includes("vbbEnsureSchemeReady"));
   assert.ok(shared.includes("vbbSchemeIdbLoaded"));
   assert.ok(shared.includes("refuse clear"));
-  assert.ok(shared.includes("VBB_FEATURE_SCHEME_VER = 3"));
+  assert.ok(shared.includes("VBB_FEATURE_SCHEME_VER = 4"));
   assert.ok(shared.includes("adjustVbbSeedForQuality"));
   assert.ok(vbb.includes("buildVbbBackupPayload"));
   assert.ok(vbb.includes("downloadVbbSchemeDbJson"));
@@ -181,7 +181,8 @@ t("键不含加速/画质；撞档后可按画质调 fps", () => {
     qualityFirst: false,
   };
   const metaQf = { ...metaBb, qualityFirst: true };
-  assert.equal(api.schemeKey(18, 2, metaBb), "18.0#1280x720|30");
+  assert.equal(api.schemeKey(18, 2, metaBb), "9.0#1280x720|30");
+  assert.equal(api.schemeKey(18, 1, metaBb), "18.0#1280x720|30");
   assert.equal(api.schemeKey(18, 1, metaQf), "18.0#1280x720|30");
   assert.ok(api.fits({ fps: 15, ...metaBb }, metaQf));
   const seed = { fps: 15, qualityFirst: false, srcFps: 30, srcW: 1280, srcH: 720 };
@@ -216,6 +217,82 @@ t("成片 fps 写回后下次命中该档，不是失败的高帧", () => {
   assert.equal(hit.fps, 15);
   assert.equal(hit.qualityFirst, true);
   assert.ok(hit.maxW >= 420);
+});
+
+t("同源不同剪辑、目标约 30 秒应沿用上次成功参数", () => {
+  const { api } = loadSchemeApi();
+  const meta = {
+    srcW: 1920,
+    srcH: 1080,
+    effW: 1920,
+    effH: 1080,
+    srcFps: 30,
+    fileBytes: 80 * 1024 * 1024,
+    qualityFirst: false,
+  };
+  const speedFor = (span, limit = 30) => span / limit;
+  const kCut = api.schemeKey(96, speedFor(96), meta);
+  const kTrim = api.schemeKey(45.4, speedFor(45.4), meta);
+  const kLong = api.schemeKey(180, speedFor(180), meta);
+  assert.equal(kCut, "30.0#1920x1080|30");
+  assert.equal(kTrim, kCut);
+  assert.equal(kLong, kCut);
+  api.saveSpan(
+    96,
+    {
+      fps: 10,
+      maxW: 640,
+      compressRounds: 0,
+      usedFallback: false,
+      speed: speedFor(96),
+      ...meta,
+    },
+    "blackbox"
+  );
+  const hit = api.loadSpan(45.4, speedFor(45.4), meta);
+  assert.ok(hit, "裁片头片尾应读到删中间那条写下的档");
+  assert.equal(hit.fps, 10);
+  assert.equal(hit.maxW, 640);
+  assert.equal(api.loadSpan(180, speedFor(180), meta).fps, 10);
+  assert.equal(api.loadSpan(12, 1, meta), null, "未压到 30 秒的短片不得沿用");
+  assert.notEqual(api.schemeKey(96, speedFor(96, 15), meta), kCut);
+  assert.equal(api.loadSpan(96, speedFor(96, 15), meta), null, "目标改成 15 秒不得沿用 30 秒档");
+  assert.equal(api.loadSpan(60, 2, { ...meta, srcW: 1280, srcH: 720, effW: 1280, effH: 720 }), null);
+  assert.equal(api.loadSpan(60, 2, { ...meta, srcFps: 25 }), null);
+  assert.notEqual(api.schemeKey(2000, 48, meta), kCut, "倍速封顶后成片仍长于 30 秒，不跟 30 秒档混用");
+});
+
+t("v3 keep 时长键按 speed 折成成片时长后再命中", () => {
+  const { api } = loadSchemeApi();
+  const speed = 96 / 30;
+  api.merge({
+    "96.0#1920x1080|30": sampleEntry({
+      ver: 3,
+      fps: 10,
+      maxW: 640,
+      speed,
+      at: 50,
+      srcW: 1920,
+      srcH: 1080,
+      effW: 1920,
+      effH: 1080,
+      srcFps: 30,
+    }),
+  });
+  const meta = {
+    srcW: 1920,
+    srcH: 1080,
+    effW: 1920,
+    effH: 1080,
+    srcFps: 30,
+    qualityFirst: false,
+  };
+  const hit = api.loadSpan(45.4, 45.4 / 30, meta);
+  assert.ok(hit, "旧 keep 键应折到 30 秒成片档");
+  assert.equal(hit.fps, 10);
+  assert.equal(api.ver, 4);
+  assert.equal(api.load()["30.0#1920x1080|30"].ver, 4);
+  assert.equal(api.load()["96.0#1920x1080|30"], undefined);
 });
 
 t("无 IDB 时 persist 仍写进同步内存", () => {
