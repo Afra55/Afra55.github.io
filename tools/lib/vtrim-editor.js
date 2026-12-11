@@ -114,6 +114,68 @@
   }
 
   /**
+   * 校准前拷一份 cts。calibrateToElement 会原地平移 ctsSec，事后无法再查旧帧号。
+   * @param {{ctsSec?:Float64Array,fps?:number,mediaCtsSec?:Float64Array}|null} timeline
+   */
+  function snapshotTrimClock(timeline) {
+    if (!timeline?.ctsSec?.length) return null;
+    const ctsSec = Float64Array.from(timeline.ctsSec);
+    const media =
+      timeline.mediaCtsSec && timeline.mediaCtsSec.length === timeline.ctsSec.length
+        ? Float64Array.from(timeline.mediaCtsSec)
+        : undefined;
+    return { fps: timeline.fps, ctsSec, mediaCtsSec: media };
+  }
+
+  /**
+   * 校准把 ctsSec 整体平移 X 之后，黄/红柄秒还停在旧时钟。
+   * 片头黄柄记的是帧起点 CTS，预览停在 frameSeekSec（约 1/4 帧内）。
+   * 平移量大于 0、且不超过这段帧内距时：拿旧 CTS 在新表上重查会落到上一帧，画面仍是原帧，GIF 片头多这一帧。
+   * 静帧很长时 1/4 帧内距可以到几十毫秒，手机常见的 15–32ms 偏移就落在里面。
+   * 片头：用旧表帧内点在新表上查「画面是哪一帧」，再写成该帧新 CTS。帧号 0 保持 0，避免把 chromeOffset 写成 trimStart。
+   * 片尾：半开上界按旧帧号映射。已含满旧表则返回 NaN，调用方继续走 exclusive，勿吸成 lastCts。
+   * 红柄：闭区间 sampleIndexAtSec，禁止走片头含缝。
+   * @returns {number} 新秒；片尾含满时为 NaN
+   */
+  function retargetSecAfterClockShift(oldTimeline, newTimeline, sec, edge) {
+    const oldArr = oldTimeline?.ctsSec;
+    const newArr = newTimeline?.ctsSec;
+    const nOld = oldArr?.length || 0;
+    const nNew = newArr?.length || 0;
+    const raw = Number(sec);
+    if (!(nOld > 0) || !(nNew > 0) || !Number.isFinite(raw)) return raw;
+    const api = typeof window !== "undefined" ? window.DevToolsMp4Timeline : null;
+    if (!api?.sampleIndexAtSec) return raw;
+    if (edge === "end") {
+      if (typeof api.exclusiveEndIndexAtSec !== "function") return NaN;
+      const endF = api.exclusiveEndIndexAtSec(oldTimeline, raw);
+      if (!(endF < nOld) || !(endF < nNew)) return NaN;
+      const t = Number(newArr[endF]);
+      return Number.isFinite(t) ? t : NaN;
+    }
+    const idx =
+      edge === "start" && typeof api.inclusiveSampleAtSec === "function"
+        ? api.inclusiveSampleAtSec(oldTimeline, raw)
+        : api.sampleIndexAtSec(oldTimeline, raw);
+    const k = Math.max(0, Math.min(nOld - 1, Math.round(Number(idx) || 0)));
+    if (edge === "start" && k <= 0) return 0;
+    let mapped = k;
+    if (edge === "start" && typeof api.frameSeekSec === "function") {
+      const park = api.frameSeekSec(oldTimeline, k);
+      if (Number.isFinite(park)) {
+        mapped =
+          typeof api.inclusiveSampleAtSec === "function"
+            ? api.inclusiveSampleAtSec(newTimeline, park)
+            : api.sampleIndexAtSec(newTimeline, park);
+      }
+    }
+    const v = Math.max(0, Math.min(nNew - 1, Math.round(Number(mapped) || 0)));
+    if (edge === "start" && v <= 0) return 0;
+    const t = Number(newArr[v]);
+    return Number.isFinite(t) ? t : raw;
+  }
+
+  /**
    * 半开片尾：包含全部视频采样的 exclusive 上界。
    * Chrome duration 常比片源轨多出音轨/空尾巴；黄柄若钉在 duration，
    * 「片尾−」会一次跳到 lastCts（数秒～十几秒），看起来像坏了。
@@ -1747,19 +1809,41 @@
     /**
      * 校准后黄柄 + 红段一起吸到成片时钟，再 clip。
      * 只吸黄柄会导致 cutouts 落在窗外，完成/落盘时被 normalize 静默清空 → 下次只剩片头片尾。
+     * clockSnap：平移前的 cts。有它就按帧号搬到新表，禁止拿旧秒在新表上重查（片头会退上一帧）。
+     * @param {{ctsSec?:Float64Array,fps?:number}|null} [clockSnap]
      */
-    function rematchHandlesAfterCalibrate() {
+    function rematchHandlesAfterCalibrate(clockSnap) {
       const beforeCuts = Array.isArray(cutouts) ? cutouts.length : 0;
-      startSec = snapToEncodeClock(startSec, { inclusive: true });
-      // 片尾是半开 exclusive：必须 exclusive 吸附，禁止 snap 成 lastCts（会少最后一帧）
-      endSec = Math.max(startSec + MIN_SPAN, snapToEncodeClock(endSec, { exclusive: true }));
+      const canRetarget = Boolean(clockSnap?.ctsSec?.length && sourceTimeline?.ctsSec?.length);
+      if (canRetarget) {
+        const startNext = retargetSecAfterClockShift(clockSnap, sourceTimeline, startSec, "start");
+        if (Number.isFinite(startNext)) startSec = clamp(startNext, 0, duration);
+        const endNext = retargetSecAfterClockShift(clockSnap, sourceTimeline, endSec, "end");
+        if (Number.isFinite(endNext)) {
+          endSec = clamp(Math.max(startSec + MIN_SPAN, endNext), 0, duration);
+        } else {
+          // 片尾已含满采样：半开 exclusive，禁止吸成 lastCts
+          endSec = Math.max(startSec + MIN_SPAN, snapToEncodeClock(endSec, { exclusive: true }));
+        }
+      } else {
+        startSec = snapToEncodeClock(startSec, { inclusive: true });
+        endSec = Math.max(startSec + MIN_SPAN, snapToEncodeClock(endSec, { exclusive: true }));
+      }
       tightenTrimToContentTimeline();
       endParkAtSec = encodeParkSecForEdge("end");
       if (beforeCuts) {
         cutouts = cutouts.map((c) => {
-          // 红柄闭区间：默认 sampleIndexAtSec；禁止黄柄 inclusive/exclusive
-          let a = snapToEncodeClock(Number(c.start) || 0);
-          let b = snapToEncodeClock(Number(c.end) || 0);
+          // 红柄闭区间：先按旧帧号落到新 CTS，再默认 sampleIndexAtSec；禁止黄柄 inclusive/exclusive
+          let a = Number(c.start) || 0;
+          let b = Number(c.end) || 0;
+          if (canRetarget) {
+            const ar = retargetSecAfterClockShift(clockSnap, sourceTimeline, a, "cut");
+            const br = retargetSecAfterClockShift(clockSnap, sourceTimeline, b, "cut");
+            if (Number.isFinite(ar)) a = ar;
+            if (Number.isFinite(br)) b = br;
+          }
+          a = snapToEncodeClock(a);
+          b = snapToEncodeClock(b);
           if (b < a + MIN_CUTOUT) b = a + MIN_CUTOUT;
           return { start: a, end: b };
         });
@@ -1785,6 +1869,7 @@
       if (closed || !sourceTimeline?.ctsSec?.length || !video) return;
       const calibrate = window.DevToolsMp4Timeline?.calibrateToElement;
       if (typeof calibrate !== "function") return;
+      const clockSnap = snapshotTrimClock(sourceTimeline);
       try {
         // 允许对已校准表再锚到本页 video（外预览与编辑器 element 不同）
         sourceTimeline.calibrated = false;
@@ -1792,7 +1877,7 @@
       } catch (_) {}
       if (sourceTimeline?.calibrated || Math.abs(Number(sourceTimeline?.chromeOffsetSec) || 0) >= 0.002) {
         try {
-          rematchHandlesAfterCalibrate();
+          rematchHandlesAfterCalibrate(clockSnap);
         } catch (_) {}
       }
     }
@@ -1866,13 +1951,14 @@
       if (timelineCalibrationTrusted(sourceTimeline)) return;
       const calibrate = window.DevToolsMp4Timeline?.calibrateToElement;
       if (typeof calibrate !== "function" || !video) return;
+      const clockSnap = snapshotTrimClock(sourceTimeline);
       try {
         // mid-check-fail / 未标 method：允许再跑；calibrate 对已 calibrated 会早退
         sourceTimeline.calibrated = false;
         await calibrate(sourceTimeline, video);
         if (sourceTimeline?.calibrated || Math.abs(Number(sourceTimeline?.chromeOffsetSec) || 0) >= 0.002) {
           try {
-            rematchHandlesAfterCalibrate();
+            rematchHandlesAfterCalibrate(clockSnap);
           } catch (_) {}
         }
       } catch (_) {}
@@ -4490,6 +4576,8 @@
     frameSnapSecFromFps,
     timelineCalibrationTrusted,
     alignTrimSecToSamples,
+    snapshotTrimClock,
+    retargetSecAfterClockShift,
     contentExclusiveEndSec,
     snapExclusiveEndSec,
     nudgeKeepEdgeSec,
