@@ -248,7 +248,34 @@ assert(
   assert(/isLikelyMobileBrowser\(\)/.test(src), "缓存宽试枪仅手机");
   assert(/不从缓存宽往下啃/.test(src), "手机超限须退回 420，不得往下啃缓存宽");
   assert(/seedDelivered:\s*true/.test(src), "seed 进预算才打沿用标记");
-  assert(/方案超限 · 完整阶梯/.test(src), "seed 超限须明示改走完整阶梯");
+  assert(/从该档继续降/.test(src), "沿用超限须从这一枪继续降");
+  assert(/不回阶梯起点/.test(src), "沿用超限不得退回阶梯起点");
+  assert(!/→ 完整阶梯/.test(src), "沿用超限不再改走完整阶梯");
+  assert(/function blackboxSeedOverContinue/.test(src), "须有沿用超限续档");
+  {
+    const m = src.match(/function blackboxSeedOverContinue\(fpsList, tried\) \{[\s\S]*?\n      \}/);
+    assert(m, "须能抽出 blackboxSeedOverContinue");
+    const fn = new Function(
+      `const V2G_BLACKBOX_QUALITY = 1;
+       const V2G_BLACKBOX_BASE_W = 420;
+       const V2G_BLACKBOX_QUALITY_LADDER = [1, 4, 6, 8, 15, 18, 22, 30];
+       ${m[0]}
+       return blackboxSeedOverContinue;`
+    )();
+    const movie = [24, 15, 12];
+    const floor = fn(movie, { fps: 12, maxW: 380, quality: 1 });
+    assert(JSON.stringify(floor.fpsList) === "[12]", "12fps 超限不得再试 24/15");
+    assert(floor.cursor.fps === 12 && floor.cursor.maxW === 380 && floor.cursor.nextQi === 1, "同宽从下一档画质起");
+    const mid = fn(movie, { fps: 15, maxW: 420, quality: 1 });
+    assert(JSON.stringify(mid.fpsList) === "[15,12]", "15fps 超限只留 15 和更低档");
+    assert(mid.fpsList[0] !== 24, "不得从阶梯起点 24 重开");
+    assert(mid.cursor.maxW === 420 && mid.cursor.nextQi === 1, "420 满画质的下一档仍是同宽降画质");
+    const deep = fn(movie, { fps: 12, maxW: 380, quality: 8 });
+    assert(deep.cursor.nextQi === 4, "已试到 q8 则从 q15 起");
+    assert(deep.fpsList.indexOf(24) < 0 && deep.fpsList.indexOf(15) < 0, "底档超限不回高帧");
+    const none = fn(movie, null);
+    assert(none.cursor == null && none.fpsList.length === 3, "没有已试档时不改阶梯");
+  }
   assert(/function blackboxDisplayFps/.test(src), "便签 fps 须跟编码目标档");
   assert(/fps\/maxW 取本次成片目标档/.test(src), "撞档须保存阶梯落地后的 fps");
   {

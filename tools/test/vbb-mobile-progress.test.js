@@ -69,6 +69,7 @@ t("阶段映射：FPS·宽·q 保留帧率宽画质", () => {
   assert.strictEqual(stage("尝试 12FPS·宽380"), "②试档 · 12帧/秒 · 宽380");
   assert.strictEqual(stage("黑盒编码 · 15FPS"), "②试档 · 15帧/秒");
   assert.strictEqual(stage("方案超限 · 完整阶梯"), "②试档");
+  assert.strictEqual(stage("沿用后超限 · 继续降档"), "②试档 · 继续降档");
   assert.strictEqual(stage("沿用方案"), "②沿用方案");
 });
 
