@@ -350,7 +350,9 @@ t("校准 rematch 须同时吸附红段，防删中间被 normalize 静默清空
   );
   assert.ok(fn.includes("clipCutoutsToWindow"), "须 clip 红段");
   assert.ok(fn.includes("snapToEncodeClock"), "红段两端须吸附");
-  assert.ok(vtrim.includes("rematchHandlesAfterCalibrate()"), "校准后须调用");
+  assert.ok(fn.includes("retargetSecAfterClockShift"), "平移后按旧帧号钉柄，禁止拿旧秒在新表重查");
+  assert.ok(/rematchHandlesAfterCalibrate\(/.test(vtrim), "校准后须调用");
+  assert.ok(vtrim.includes("const clockSnap = snapshotTrimClock(sourceTimeline);"), "平移前先拷 cts");
 });
 
 t("prepare：时间编辑先导出再 GIF", () => {
@@ -694,6 +696,111 @@ t("外预览片头落在 startF 帧内，不 seek 裸 keep.start", () => {
   const done = vbb.slice(vbb.indexOf("外预览落点与成片 keep 首帧一致"), vbb.indexOf("syncVbbEditPreview();", vbb.indexOf("外预览落点与成片 keep 首帧一致")));
   assert.ok(done.includes("vbbKeepHeadSeekSec"));
   assert.ok(!/encodeKeeps\[0\]\?\.start/.test(done));
+});
+
+function loadRetarget(mp4Api) {
+  const fn = vtrim.match(/function retargetSecAfterClockShift\(oldTimeline, newTimeline, sec, edge\) \{[\s\S]*?\n  \}/);
+  assert.ok(fn, "须能抽出 retargetSecAfterClockShift");
+  const box = { window: { DevToolsMp4Timeline: mp4Api } };
+  vm.runInNewContext(
+    `
+    const window = this.window;
+    ${fn[0]}
+    this.retargetSecAfterClockShift = retargetSecAfterClockShift;
+    `,
+    box
+  );
+  return box.retargetSecAfterClockShift;
+}
+
+function shiftedPair(fps, n, x) {
+  const oldTl = { fps, ctsSec: Float64Array.from({ length: n }, (_, i) => i / fps) };
+  const newTl = {
+    fps,
+    ctsSec: Float64Array.from({ length: n }, (_, i) => i / fps + x),
+    mediaCtsSec: Float64Array.from(oldTl.ctsSec),
+    chromeOffsetSec: x,
+  };
+  return { oldTl, newTl };
+}
+
+t("校准平移后片头跟预览帧内点，不跟裸 CTS 退上一帧", () => {
+  const api = loadMp4Api();
+  const retarget = loadRetarget(api);
+  // 偏移小于 1/4 帧：裸 CTS 落到上一帧，帧内点仍是原帧
+  const xSmall = 0.005;
+  const p30 = shiftedPair(30, 90, xSmall);
+  const start30 = 10 / 30;
+  assert.strictEqual(api.sampleRangeForKeep(p30.newTl, start30, 1).startF, 9, "旧 CTS 在新表上是上一帧");
+  const park = api.frameSeekSec(p30.oldTl, 10);
+  assert.strictEqual(api.inclusiveSampleAtSec(p30.newTl, park), 10, "预览帧内点仍是帧 10");
+  const next30 = retarget(p30.oldTl, p30.newTl, start30, "start");
+  assert.ok(Math.abs(next30 - (start30 + xSmall)) < 1e-9, `钉到画面那一帧：${next30}`);
+  assert.strictEqual(api.sampleRangeForKeep(p30.newTl, next30, 1).startF, 10);
+
+  // 偏移大于 1/4 帧：画面也已经是上一帧，必须跟着画面，不能把帧号硬留在 10
+  const xBig = 0.02;
+  const pBig = shiftedPair(30, 90, xBig);
+  const shown = retarget(pBig.oldTl, pBig.newTl, start30, "start");
+  assert.strictEqual(api.sampleRangeForKeep(pBig.newTl, shown, 1).startF, 9);
+
+  // 60fps 帧距 16.7ms，20ms 偏移让裸 CTS 退两档，帧内点只退一档。GIF 要跟画面。
+  const p60 = shiftedPair(60, 120, xBig);
+  const start60 = 10 / 60;
+  assert.strictEqual(api.sampleRangeForKeep(p60.newTl, start60, 1).startF, 8, "裸 CTS 退到帧 8");
+  const next60 = retarget(p60.oldTl, p60.newTl, start60, "start");
+  assert.strictEqual(api.sampleRangeForKeep(p60.newTl, next60, 1).startF, 9, "画面在帧 9");
+
+  // 静帧 100ms（下标 1）：1/4 帧内距 25ms，20ms 偏移只让裸 CTS 退帧，画面仍是这一帧
+  const oldCts = [0, 0.033, 0.133, 0.166, 0.2, 0.5, 0.6];
+  const oldTl = { fps: 30, ctsSec: Float64Array.from(oldCts) };
+  const newTl = {
+    fps: 30,
+    ctsSec: Float64Array.from(oldCts, (t) => t + xBig),
+    mediaCtsSec: Float64Array.from(oldCts),
+  };
+  assert.strictEqual(api.sampleRangeForKeep(newTl, 0.033, 1).startF, 0, "静帧裸 CTS 退到上一帧");
+  const held = retarget(oldTl, newTl, 0.033, "start");
+  assert.ok(Math.abs(held - (0.033 + xBig)) < 1e-9, `静帧钉住画面：${held}`);
+  assert.strictEqual(api.sampleRangeForKeep(newTl, held, 1).startF, 1);
+
+  const ms10 = Math.round((10 / 30) * 1000) / 1000;
+  const seamTl = shiftedPair(30, 90, 0.003);
+  assert.strictEqual(api.inclusiveSampleAtSec(seamTl.oldTl, ms10), 10, "含缝仍是帧 10");
+  const seam = retarget(seamTl.oldTl, seamTl.newTl, ms10, "start");
+  assert.strictEqual(api.sampleRangeForKeep(seamTl.newTl, seam, 1).startF, 10, "含缝且偏移小于帧内距仍是帧 10");
+});
+
+t("未裁片头保持 0；片尾半开与红柄闭区间不跟着片头吸", () => {
+  const api = loadMp4Api();
+  const retarget = loadRetarget(api);
+  const x = 0.02;
+  const { oldTl, newTl } = shiftedPair(30, 60, x);
+  assert.strictEqual(retarget(oldTl, newTl, 0, "start"), 0, "帧 0 不得抬成 chromeOffset");
+  assert.strictEqual(retarget(oldTl, newTl, 0.01, "start"), 0, "仍在首帧内也保持 0");
+
+  const endSec = 20 / 30;
+  const endNext = retarget(oldTl, newTl, endSec, "end");
+  assert.ok(Math.abs(endNext - (endSec + x)) < 1e-9, `片尾钉到新 CTS：${endNext}`);
+  assert.strictEqual(api.exclusiveEndIndexAtSec(newTl, endNext), 20, "半开上界帧号不变");
+  assert.ok(Number.isNaN(retarget(oldTl, newTl, 60 / 30, "end")), "已含满旧表的片尾不要吸成 lastCts");
+
+  const cutSec = 6 / 30 - 0.0004;
+  assert.strictEqual(api.sampleIndexAtSec(oldTl, cutSec), 5);
+  assert.strictEqual(api.inclusiveSampleAtSec(oldTl, cutSec), 6, "0.4ms 含缝会进下一帧");
+  const cutNext = retarget(oldTl, newTl, cutSec, "cut");
+  assert.ok(Math.abs(cutNext - (5 / 30 + x)) < 1e-9, "红柄走闭区间，不因含缝进下一帧");
+});
+
+t("导出帧号跟半开窗走，不另钉 keep.startF", () => {
+  const api = loadMp4Api();
+  const { resolveKeepExportBounds } = loadBounds(api);
+  const cts = Float64Array.from({ length: 90 }, (_, i) => i / 30);
+  const tl = { fps: 30, ctsSec: cts, mediaCtsSec: Float64Array.from(cts) };
+  const b = resolveKeepExportBounds({ start: cts[10], end: cts[40], startF: 11, endF: 40 }, tl, 30);
+  assert.strictEqual(b.startF, 10, "秒值已在帧 10 时，不因旧 startF 再加一帧");
+  assert.strictEqual(b.endF, 40);
+  assert.strictEqual(b.demuxStartF, 10);
 });
 
 console.log(`vbb-preview-encode-align.test.js: ${n} passed`);
