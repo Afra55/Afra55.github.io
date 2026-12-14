@@ -88,6 +88,13 @@
       tags: ["ai", "skill", "教育", "github"],
     },
     {
+      id: "jiangshan-map",
+      title: "江山时序",
+      desc: "中国历史交互地图时间轴（前 403–今）：18 朝、200+ 疆域快照、古今地名溯源与诗词行迹；可拖时间轴、点城开谱系，在线即用（GPL-3.0）。",
+      url: "https://deanchen.me/jiangshan-map/",
+      tags: ["历史", "地图", "科普", "github"],
+    },
+    {
       id: "strix",
       title: "Strix",
       desc: "开源 AI 渗透测试工具：自主 AI 黑客动态运行你的代码，发现并验证漏洞（真实 PoC），多智能体协同；需 Docker + LLM 密钥（Apache-2.0）。仅限已授权目标。",
