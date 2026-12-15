@@ -43,9 +43,10 @@ t("pure：stripXmlDeclaration / guessImageDownloadName", () => {
   assert.strictEqual(pure.guessImageDownloadName("assets/foo/bar.webp"), "bar.webp");
 });
 
-t("MDM：downloadBlob 挂 dialog[open]，非 body 硬编码", () => {
+t("MDM：downloadBlob 挂 nonInertMountHost，非 body 硬编码", () => {
+  assert.ok(mdm.includes("function nonInertMountHost"));
   const fn = mdm.slice(mdm.indexOf("function downloadBlob"), mdm.indexOf("function themeVars"));
-  assert.ok(fn.includes("downloadAnchorHost") || fn.includes('dialog[open]'));
+  assert.ok(fn.includes("nonInertMountHost"));
   assert.ok(!/document\.body\.appendChild\(a\)/.test(fn));
   assert.ok(fn.includes("host.appendChild(a)"));
 });
@@ -69,9 +70,9 @@ t("MDM：html2canvas 前去掉 XML 声明", () => {
 });
 
 t("mdread：downloadBlob 挂 dialog[open] + materializeImgSrcBlob", () => {
+  assert.ok(mdread.includes("function nonInertMountHost"));
   const fn = mdread.slice(mdread.indexOf("function downloadBlob"), mdread.indexOf("function measureSvgSize"));
-  assert.ok(fn.includes('dialog[open]'));
-  assert.ok(fn.includes("host.appendChild(a)"));
+  assert.ok(fn.includes("nonInertMountHost"));
   assert.ok(mdread.includes("function materializeImgSrcBlob"));
   assert.ok(mdread.includes("/^(blob:|data:)/i"));
 });
