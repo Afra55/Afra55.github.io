@@ -188,11 +188,17 @@
   }
 
   function downloadBlob(blob, name) {
+    if (!blob) throw new Error("无可下载内容");
+    const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
+    a.href = url;
     a.download = name || "download.bin";
+    // modal <dialog> 打开时 body 为 inert：须把 <a> 挂进打开的 dialog
+    const host = document.querySelector("dialog[open]") || document.body;
+    host.appendChild(a);
     a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
   }
 
   function measureSvgSize(svg) {
@@ -593,8 +599,7 @@
           toast?.("已下载 table.csv");
         } else if (mode === "img" && payload.src) {
           try {
-            const res = await fetch(payload.src);
-            const blob = await res.blob();
+            const blob = await materializeImgSrcBlob(payload.src, host.querySelector("img"));
             const name = payload.name || "image.png";
             downloadBlob(blob, name);
             toast?.(`已下载 ${name}`);
@@ -616,9 +621,9 @@
         toast?.("正在导出图片…");
         let blob = null;
         if (mode === "svg" && payload.svg) {
-          // 离屏灌 SVG 再截
+          // 离屏灌 SVG 再截（去掉 XML 声明，避免 HTML 解析丢 SVG）
           const wrap = document.createElement("div");
-          wrap.innerHTML = payload.svg;
+          wrap.innerHTML = String(payload.svg || "").replace(/^\s*<\?xml[^?]*\?>\s*/i, "");
           blob = await rasterizeDomAsImage(wrap, mime);
         } else if (mode === "img" && payload.src) {
           const img = host.querySelector("img") || Object.assign(new Image(), { src: payload.src });
@@ -629,12 +634,17 @@
               img.onerror = () => reject(new Error("图片加载失败"));
             }
           });
-          const canvas = document.createElement("canvas");
-          canvas.width = img.naturalWidth || img.width || 1;
-          canvas.height = img.naturalHeight || img.height || 1;
-          const ctx = canvas.getContext("2d");
-          ctx.drawImage(img, 0, 0);
-          blob = await new Promise((resolve) => canvas.toBlob(resolve, mime, fmt === "jpeg" ? 0.92 : undefined));
+          try {
+            const canvas = document.createElement("canvas");
+            canvas.width = img.naturalWidth || img.width || 1;
+            canvas.height = img.naturalHeight || img.height || 1;
+            const ctx = canvas.getContext("2d");
+            ctx.drawImage(img, 0, 0);
+            blob = await new Promise((resolve) => canvas.toBlob(resolve, mime, fmt === "jpeg" ? 0.92 : undefined));
+          } catch (_) {
+            blob = null;
+          }
+          if (!blob) blob = await materializeImgSrcBlob(payload.src, img);
         } else {
           blob = await rasterizeDomAsImage(host, mime);
         }
@@ -648,6 +658,34 @@
         exporting = false;
         if (sum) sum.textContent = "下载";
       }
+    }
+
+    /** blob: / data: / http(s) / 已加载 img → 落文件用 Blob */
+    async function materializeImgSrcBlob(src, imgEl) {
+      const s = String(src || "").trim();
+      if (/^(blob:|data:)/i.test(s)) {
+        const res = await fetch(s);
+        if (!res.ok) throw new Error(`读取失败 HTTP ${res.status}`);
+        return await res.blob();
+      }
+      if (s) {
+        try {
+          const res = await fetch(s);
+          if (res.ok) return await res.blob();
+        } catch (_) {}
+      }
+      const img = imgEl || host.querySelector("img");
+      if (img && img.naturalWidth) {
+        const canvas = document.createElement("canvas");
+        canvas.width = img.naturalWidth;
+        canvas.height = img.naturalHeight;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) throw new Error("无法创建画布");
+        ctx.drawImage(img, 0, 0);
+        const b = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+        if (b) return b;
+      }
+      throw new Error("无法读取当前图片（blob / data / assets）");
     }
 
     dlWrap?.querySelector(".lb-dl-menu")?.addEventListener("click", (e) => {

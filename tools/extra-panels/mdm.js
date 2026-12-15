@@ -6057,11 +6057,17 @@
 
     // ---- export ----
     function downloadBlob(blob, name) {
+      if (!blob) throw new Error("无可下载内容");
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = name;
-      document.body.appendChild(a);
+      a.download = name || "download.bin";
+      // modal <dialog> 打开时 body 为 inert：挂 body 再 a.click() 会静默失败
+      const host =
+        (typeof MP.downloadAnchorHost === "function" ? MP.downloadAnchorHost(document) : null) ||
+        document.querySelector("dialog[open]") ||
+        document.body;
+      host.appendChild(a);
       a.click();
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 2000);
@@ -8938,7 +8944,12 @@
       const holder = document.createElement("div");
       holder.style.cssText =
         "position:fixed;left:-100000px;top:0;pointer-events:none;background:#ffffff;";
-      holder.innerHTML = svgMarkup;
+      // XML 声明会干扰 HTML 解析；离屏挂载只留 SVG 元素
+      const html =
+        typeof MP.stripXmlDeclaration === "function"
+          ? MP.stripXmlDeclaration(svgMarkup)
+          : String(svgMarkup || "").replace(/^\s*<\?xml[^?]*\?>\s*/i, "");
+      holder.innerHTML = html;
       document.body.appendChild(holder);
       try {
         const canvas = await window.html2canvas(holder, {
@@ -9018,6 +9029,7 @@
           `<details class="mdm-lightbox-dl" id="mdm-lightbox-dl">` +
           `<summary class="ghost-btn" id="mdm-lightbox-dl-sum">下载</summary>` +
           `<div class="mdm-lightbox-dl-menu" role="menu">` +
+          `<button type="button" data-fmt="src" id="mdm-lightbox-dl-src" hidden>原图</button>` +
           `<button type="button" data-fmt="svg" id="mdm-lightbox-dl-svg">SVG</button>` +
           `<button type="button" data-fmt="png">PNG</button>` +
           `<button type="button" data-fmt="jpeg">JPEG</button>` +
@@ -9065,10 +9077,11 @@
       const zoomResetBtn = dlg.querySelector("#mdm-lightbox-zoom-reset");
       const dlWrap = dlg.querySelector("#mdm-lightbox-dl");
       const dlSvgBtn = dlg.querySelector("#mdm-lightbox-dl-svg");
+      let dlSrcBtn = dlg.querySelector("#mdm-lightbox-dl-src");
       let dlCodeBtn = dlg.querySelector("#mdm-lightbox-dl-code");
       let dlCsvBtn = dlg.querySelector("#mdm-lightbox-dl-csv");
       let dlTableHtmlBtn = dlg.querySelector("#mdm-lightbox-dl-table-html");
-      const ensureDlBtn = (id, fmt, label) => {
+      const ensureDlBtn = (id, fmt, label, prepend) => {
         let btn = dlg.querySelector(`#${id}`);
         if (!btn && dlWrap) {
           const menu = dlWrap.querySelector(".mdm-lightbox-dl-menu");
@@ -9079,11 +9092,13 @@
             btn.setAttribute("data-fmt", fmt);
             btn.hidden = true;
             btn.textContent = label;
-            menu.appendChild(btn);
+            if (prepend && menu.firstChild) menu.insertBefore(btn, menu.firstChild);
+            else menu.appendChild(btn);
           }
         }
         return btn;
       };
+      dlSrcBtn = ensureDlBtn("mdm-lightbox-dl-src", "src", "原图", true) || dlSrcBtn;
       dlCodeBtn = ensureDlBtn("mdm-lightbox-dl-code", "code", "源码文件") || dlCodeBtn;
       dlCsvBtn = ensureDlBtn("mdm-lightbox-dl-csv", "csv", "CSV") || dlCsvBtn;
       dlTableHtmlBtn = ensureDlBtn("mdm-lightbox-dl-table-html", "table-html", "HTML") || dlTableHtmlBtn;
@@ -9096,6 +9111,9 @@
       let exportCodeExt = "txt";
       let exportTableEl = null;
       let exportBaseName = "image";
+      let exportImgSrc = "";
+      let exportAssetRel = "";
+      let exportOrigName = "";
       /** @type {"img"|"svg"|"code"|"table"} */
       let previewMode = "img";
       let lightboxExporting = false;
@@ -9217,6 +9235,8 @@
       function syncDownloadUi() {
         const isCode = previewMode === "code";
         const isTable = previewMode === "table";
+        const isImg = previewMode === "img";
+        if (dlSrcBtn) dlSrcBtn.hidden = !isImg;
         if (dlSvgBtn) dlSvgBtn.hidden = !exportSvgMarkup || isCode || isTable;
         if (dlCodeBtn) dlCodeBtn.hidden = !isCode;
         if (dlCsvBtn) dlCsvBtn.hidden = !isTable;
@@ -9228,6 +9248,32 @@
         if (dlWrap) {
           dlWrap.open = false;
         }
+      }
+
+      /** 当前放大图 → Blob：优先 assets 库内读；再 blob:/data:/http(s)；最后 canvas */
+      async function materializeLightboxImageBlob() {
+        if (exportAssetRel) {
+          try {
+            return await readAssetBlob(exportAssetRel);
+          } catch (_) {}
+        }
+        const src = String(exportImgSrc || imgEl.currentSrc || imgEl.src || "").trim();
+        if (/^(blob:|data:)/i.test(src)) {
+          const res = await fetch(src);
+          if (!res.ok) throw new Error(`读取失败 HTTP ${res.status}`);
+          return await res.blob();
+        }
+        if (src && src !== window.location.href) {
+          try {
+            const res = await fetch(src);
+            if (res.ok) return await res.blob();
+          } catch (_) {}
+        }
+        if (imgEl.naturalWidth) {
+          const b = await rasterizeImgElement(imgEl, "image/png", 1);
+          if (b) return b;
+        }
+        throw new Error("无法读取当前图片（blob / data / assets）");
       }
 
       /** 代码/表格宿主 → 位图（去掉缩放 transform，离屏白底截图） */
@@ -9292,6 +9338,9 @@
         exportCodeExt = "txt";
         exportTableEl = null;
         exportBaseName = "image";
+        exportImgSrc = "";
+        exportAssetRel = "";
+        exportOrigName = "";
         previewMode = "img";
         stage.classList.remove("is-code-mode", "is-table-mode");
         syncDownloadUi();
@@ -9325,6 +9374,13 @@
         exportCodeText = "";
         exportTableEl = null;
         exportBaseName = String(opts.baseName || "image").replace(/[^\w\u4e00-\u9fff.-]+/g, "_") || "image";
+        exportImgSrc = String(src || "");
+        exportAssetRel = String(opts.assetRel || "");
+        exportOrigName =
+          String(opts.fileName || "").replace(/[^\w\u4e00-\u9fff.-]+/g, "_") ||
+          (typeof MP.guessImageDownloadName === "function"
+            ? MP.guessImageDownloadName(exportImgSrc, `${exportBaseName}.png`)
+            : `${exportBaseName}.png`);
         previewMode = "img";
         stage.classList.remove("is-code-mode", "is-table-mode");
         svgHost.innerHTML = "";
@@ -9346,7 +9402,7 @@
         };
         imgEl.src = src;
         imgEl.alt = alt || "";
-        if (cap) cap.textContent = alt || "图片预览 · 滚轮缩放 · 拖拽平移 · 可下载";
+        if (cap) cap.textContent = alt || "图片预览 · 滚轮缩放 · 拖拽平移 · 可下载原图/图片";
         showModal();
         if (imgEl.complete && imgEl.naturalWidth) fitImage();
       }
@@ -9362,6 +9418,9 @@
         exportCodeText = "";
         exportTableEl = null;
         exportBaseName = "mermaid-chart";
+        exportImgSrc = "";
+        exportAssetRel = "";
+        exportOrigName = "";
         previewMode = "svg";
         stage.classList.remove("is-code-mode", "is-table-mode");
         imgEl.removeAttribute("src");
@@ -9388,6 +9447,9 @@
         exportCodeText = "";
         exportTableEl = null;
         exportBaseName = "mermaid-chart";
+        exportImgSrc = "";
+        exportAssetRel = "";
+        exportOrigName = "";
         previewMode = "svg";
         stage.classList.remove("is-code-mode", "is-table-mode");
         imgEl.hidden = true;
@@ -9418,6 +9480,9 @@
         exportCodeExt = codeBlockExt(pre);
         exportTableEl = null;
         exportBaseName = `code`;
+        exportImgSrc = "";
+        exportAssetRel = "";
+        exportOrigName = "";
         previewMode = "code";
         stage.classList.add("is-code-mode");
         stage.classList.remove("is-table-mode");
@@ -9461,6 +9526,9 @@
         exportCodeText = "";
         exportTableEl = table;
         exportBaseName = "table";
+        exportImgSrc = "";
+        exportAssetRel = "";
+        exportOrigName = "";
         previewMode = "table";
         stage.classList.add("is-table-mode");
         stage.classList.remove("is-code-mode");
@@ -9539,6 +9607,16 @@
         const codeSnapshot = exportCodeText;
         const codeExt = exportCodeExt || "txt";
         try {
+          if (fmt === "src" || (fmt === "original" && previewMode === "img")) {
+            lightboxExporting = true;
+            setLightboxExportUi(true, "下载中…");
+            const blob = await materializeLightboxImageBlob();
+            const name = exportOrigName || `${exportBaseName || "image"}.png`;
+            downloadBlob(blob, name);
+            toast(`已下载 ${name}`);
+            if (dlWrap) dlWrap.open = false;
+            return;
+          }
           if (fmt === "code" || (previewMode === "code" && (fmt === "txt" || fmt === "code"))) {
             if (!codeSnapshot.trim()) {
               toast("代码为空");
@@ -9603,6 +9681,19 @@
           } else if (previewMode === "code" || previewMode === "table") {
             const layer = previewMode === "code" ? codeHost : tableHost;
             blob = await rasterizeLightboxDom(layer, mime);
+          } else if (previewMode === "img") {
+            try {
+              if (imgEl.naturalWidth) blob = await rasterizeImgElement(imgEl, mime);
+            } catch (_) {
+              blob = null;
+            }
+            // canvas 污染/失败时：仍落原图文件（扩展名跟 mime 走）
+            if (!blob) {
+              const raw = await materializeLightboxImageBlob();
+              if (fmt === "png" || fmt === "jpeg" || fmt === "webp") {
+                blob = raw;
+              }
+            }
           } else if (imgEl.naturalWidth) {
             blob = await rasterizeImgElement(imgEl, mime);
           }
@@ -9660,7 +9751,16 @@
         if (!src || src === window.location.href) return;
         e.preventDefault();
         e.stopPropagation();
-        openPreview(src, img.getAttribute("alt") || "", { baseName: "image" });
+        const rel = img.getAttribute("data-mdm-asset") || "";
+        const file = (rel.split("/").pop() || "").trim();
+        const base =
+          (file.replace(/\.[^.]+$/, "") || img.getAttribute("alt") || "image")
+            .replace(/[^\w\u4e00-\u9fff.-]+/g, "_") || "image";
+        openPreview(src, img.getAttribute("alt") || "", {
+          baseName: base,
+          assetRel: rel,
+          fileName: file || undefined,
+        });
       });
 
       closeBtn?.addEventListener("click", (e) => {

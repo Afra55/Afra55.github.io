@@ -561,6 +561,48 @@
   }
 
   /**
+   * 触发本地下载时的挂载点：modal `<dialog open>` 会把 body 设为 inert，
+   * `<a download>` 挂到 body 上再 click 会静默失败，须挂进打开的 dialog。
+   * @param {Document} [doc]
+   * @returns {Element}
+   */
+  function downloadAnchorHost(doc) {
+    const d = doc || (typeof document !== "undefined" ? document : null);
+    if (!d) return null;
+    return d.querySelector("dialog[open]") || d.body || null;
+  }
+
+  /** 去掉 SVG 的 XML 声明，便于作为 HTML 片段 innerHTML（html2canvas 离屏挂载） */
+  function stripXmlDeclaration(markup) {
+    return String(markup || "").replace(/^\s*<\?xml[^?]*\?>\s*/i, "");
+  }
+
+  /**
+   * 从图片 src / 资源路径猜下载文件名（保留扩展名）。
+   * @param {string} src
+   * @param {string} [fallback="image.png"]
+   */
+  function guessImageDownloadName(src, fallback = "image.png") {
+    const fb = String(fallback || "image.png") || "image.png";
+    const s = String(src || "").trim();
+    if (!s) return fb;
+    if (/^data:/i.test(s)) {
+      const m = s.match(/^data:image\/([a-z0-9.+-]+);/i);
+      const sub = (m?.[1] || "png").toLowerCase().replace("+xml", "").replace("jpeg", "jpg");
+      const ext = sub === "svg" ? "svg" : sub === "jpg" ? "jpg" : sub === "webp" ? "webp" : sub === "gif" ? "gif" : "png";
+      return `image.${ext}`;
+    }
+    try {
+      const path = s.split(/[?#]/)[0] || "";
+      const base = path.split("/").pop() || "";
+      if (base && /\.[a-z0-9]{1,8}$/i.test(base)) {
+        return base.replace(/[^\w\u4e00-\u9fff.-]+/g, "_") || fb;
+      }
+    } catch (_) {}
+    return fb;
+  }
+
+  /**
    * Mermaid/SVG 导出尺寸：优先 viewBox / 绝对宽高，勿被 width=100% 的屏上缩略尺寸压扁。
    * @param {{viewBoxW?:number,viewBoxH?:number,attrW?:string,attrH?:string,baseW?:number,baseH?:number,rectW?:number,rectH?:number}} input
    */
@@ -609,6 +651,9 @@
     parseSearch,
     joinDocPath,
     isMermaidSvgTextHit,
+    downloadAnchorHost,
+    stripXmlDeclaration,
+    guessImageDownloadName,
     measureSvgExportSize,
     normalizeMdText,
     setMarkdownTask,
