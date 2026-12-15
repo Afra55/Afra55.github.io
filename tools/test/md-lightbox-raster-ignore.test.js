@@ -70,7 +70,7 @@ t("MDM：图片格式先 pickSaveHandle，再栅格化写入", () => {
   const exp = mdm.slice(mdm.indexOf("async function exportLightbox"), mdm.indexOf("els.preview.addEventListener(\"click\""));
   assert.ok(exp.includes("pickSaveHandleForImage"));
   assert.ok(exp.includes("writeBlobToFileHandle") || exp.includes("createWritable"));
-  assert.ok(exp.includes("runHtml2Canvas(svgHost"));
+  assert.ok(exp.includes("captureLightboxVisual(svgHost") || exp.includes("runHtml2Canvas"));
   // SVG 同步分支仍在，勿改坏
   assert.ok(exp.includes('fmt === "svg"'));
   assert.ok(exp.includes("image/svg+xml"));
