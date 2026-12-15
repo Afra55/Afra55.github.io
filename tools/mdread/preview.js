@@ -223,13 +223,19 @@
 
   function downloadBlob(blob, name) {
     if (!blob) throw new Error("无可下载内容");
+    if (typeof navigator !== "undefined" && typeof navigator.msSaveOrOpenBlob === "function") {
+      navigator.msSaveOrOpenBlob(blob, name || "download.bin");
+      return;
+    }
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
     a.download = name || "download.bin";
+    a.rel = "noopener";
     // modal <dialog> 打开时 body 为 inert：须把 <a> 挂进打开的 dialog
-    nonInertMountHost().appendChild(a);
-    a.click();
+    const host = nonInertMountHost();
+    host.appendChild(a);
+    a.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, view: window }));
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 2000);
   }
@@ -446,28 +452,65 @@
   async function rasterizeDomAsImage(el, mime, scale = 2, bgFrom) {
     const ok = await ensureHtml2Canvas();
     if (!ok) throw new Error("截图库加载失败");
-    const bg = resolveCaptureBg(bgFrom || el, mime);
+    if (!el) throw new Error("无可截取内容");
+    const dlg = el.closest?.("dialog") || document.querySelector("dialog[open]");
+    const bg = resolveCaptureBg(bgFrom || dlg || el, mime);
+    const isSvg = String(el.tagName || "").toLowerCase() === "svg";
     let color = "#e6edf3";
     let fontFamily = "sans-serif";
     let fontSize = "16px";
+    let pad = isSvg ? "0" : "16px";
     try {
       const cs = getComputedStyle(el);
       color = cs.color || color;
       fontFamily = cs.fontFamily || fontFamily;
       fontSize = cs.fontSize || fontSize;
+      if (!isSvg) pad = cs.padding || pad;
     } catch (_) {}
+    let w = 0;
+    let h = 0;
+    if (isSvg) {
+      try {
+        const bb = el.getBBox?.();
+        if (bb?.width && bb?.height) {
+          w = bb.width;
+          h = bb.height;
+        }
+      } catch (_) {}
+      if (!w || !h) {
+        const sz = measureSvgSize(el);
+        w = sz.w;
+        h = sz.h;
+      }
+    } else {
+      try {
+        const r = el.getBoundingClientRect();
+        w = r.width;
+        h = r.height;
+      } catch (_) {}
+    }
+    w = Math.max(1, Math.round(w || 800));
+    h = Math.max(1, Math.round(h || 600));
     const clone = el.cloneNode(true);
-    clone.style.cssText =
-      "position:static;transform:none;left:auto;top:auto;margin:0;max-width:none;display:block;";
-    inlineComputedStylesForCapture(el, clone);
+    if (isSvg) {
+      clone.setAttribute("width", String(w));
+      clone.setAttribute("height", String(h));
+      clone.style.cssText =
+        "display:block;width:100%;height:100%;max-width:none;transform:none;margin:0;";
+    } else {
+      clone.style.cssText =
+        "position:static;transform:none;left:auto;top:auto;margin:0;max-width:none;display:block;";
+    }
+    if (el.isConnected) inlineComputedStylesForCapture(el, clone);
     const holder = document.createElement("div");
     holder.style.cssText =
-      `position:fixed;left:-100000px;top:0;pointer-events:none;padding:16px;background:${bg};` +
-      `color:${color};font-family:${fontFamily};font-size:${fontSize};`;
+      `position:fixed;left:-100000px;top:0;pointer-events:none;padding:${pad};background:${bg};` +
+      `color:${color};font-family:${fontFamily};font-size:${fontSize};` +
+      (isSvg ? `width:${w}px;height:${h}px;overflow:hidden;margin:0;` : "");
     holder.appendChild(clone);
     // lightbox 打开时 body inert：html2canvas 挂 body 会永久挂起
-    const host = nonInertMountHost();
-    host.appendChild(holder);
+    const mount = nonInertMountHost();
+    mount.appendChild(holder);
     const restoreIgnore = suspendCaptureIgnore(holder);
     const h2cOpts = (foreignObjectRendering) => ({
       backgroundColor: bg,
@@ -753,22 +796,7 @@
       const base =
         mode === "code" ? "code" : mode === "table" ? "table" : mode === "img" ? "image" : "mermaid-chart";
       const outName = `${base}.${ext}`;
-      // 异步截图会丢掉手势：先选保存路径（支持时）
-      let saveHandle = null;
-      if (typeof window.showSaveFilePicker === "function") {
-        try {
-          saveHandle = await window.showSaveFilePicker({
-            suggestedName: outName,
-            types: [{ description: "Image", accept: { [mime]: ["." + ext] } }],
-          });
-        } catch (err) {
-          if (err && err.name === "AbortError") {
-            if (dlWrap) dlWrap.open = false;
-            return;
-          }
-          saveHandle = null;
-        }
-      }
+      // 直接 blob 下载：弹层内另开系统保存框易失败/取消后像「无法下载」
       exporting = true;
       const sum = dlg.querySelector("#mdread-lb-dl-sum");
       if (sum) sum.textContent = "导出中…";
@@ -776,18 +804,32 @@
         toast?.("正在导出图片…");
         let blob = null;
         if (mode === "svg" && payload.svg) {
-          // 克隆宿主所见再截（对齐主题）；失败再离屏灌 markup
+          // 优先截 SVG 本体（对齐所见）；失败再离屏灌 markup
           try {
-            if (host.querySelector("svg")) {
-              blob = await rasterizeDomAsImage(host, mime, 2, stage);
-            }
+            const liveSvg = host.querySelector("svg");
+            if (liveSvg) blob = await rasterizeDomAsImage(liveSvg, mime, 2, dlg);
           } catch (_) {
             blob = null;
           }
           if (!blob) {
+            try {
+              if (host.querySelector("svg")) {
+                blob = await rasterizeDomAsImage(host, mime, 2, dlg);
+              }
+            } catch (_) {
+              blob = null;
+            }
+          }
+          if (!blob) {
             const wrap = document.createElement("div");
             wrap.innerHTML = String(payload.svg || "").replace(/^\s*<\?xml[^?]*\?>\s*/i, "");
-            blob = await rasterizeDomAsImage(wrap, mime, 2, stage || document.documentElement);
+            document.body.appendChild(wrap);
+            wrap.style.cssText = "position:fixed;left:-100000px;top:0;";
+            try {
+              blob = await rasterizeDomAsImage(wrap, mime, 2, dlg || document.documentElement);
+            } finally {
+              wrap.remove();
+            }
           }
         } else if (mode === "img" && payload.src) {
           const img = host.querySelector("img") || Object.assign(new Image(), { src: payload.src });
@@ -810,19 +852,10 @@
           }
           if (!blob) blob = await materializeImgSrcBlob(payload.src, img);
         } else {
-          blob = await rasterizeDomAsImage(host, mime);
+          blob = await rasterizeDomAsImage(host, mime, 2, dlg);
         }
         if (!blob) throw new Error("浏览器无法编码该格式");
-        if (saveHandle) {
-          const writable = await saveHandle.createWritable();
-          try {
-            await writable.write(blob);
-          } finally {
-            await writable.close();
-          }
-        } else {
-          downloadBlob(blob, outName);
-        }
+        downloadBlob(blob, outName);
         toast?.(`已下载 ${outName}`);
         if (dlWrap) dlWrap.open = false;
       } catch (err) {
