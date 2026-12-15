@@ -38,4 +38,11 @@ t("mdread：下载菜单含 PNG/JPEG/WebP + 源文件", () => {
   assert.ok(mdread.includes("PNG 图片"));
 });
 
+t("MDM/mdread：modal 下载挂 dialog，图片可 materialize", () => {
+  assert.ok(mdm.includes("materializeLightboxImageBlob"));
+  assert.ok(mdm.includes('dialog[open]') || mdm.includes("downloadAnchorHost"));
+  assert.ok(mdread.includes("materializeImgSrcBlob"));
+  assert.ok(mdread.includes('dialog[open]'));
+});
+
 console.log(`md-lightbox-img-dl.test.js: ${n} passed`);
