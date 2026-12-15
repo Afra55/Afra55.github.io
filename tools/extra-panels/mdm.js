@@ -6100,6 +6100,29 @@
       });
     }
 
+    /** 截图前摘掉 dialog 上的 html2canvas-ignore（否则离屏节点在克隆时被整棵丢掉） */
+    function suspendCaptureIgnore(fromEl) {
+      if (typeof MP.suspendHtml2CanvasIgnore === "function") {
+        return MP.suspendHtml2CanvasIgnore(fromEl);
+      }
+      const stripped = [];
+      let n = fromEl;
+      while (n && n.nodeType === 1) {
+        if (n.hasAttribute("data-html2canvas-ignore")) {
+          stripped.push(n);
+          n.removeAttribute("data-html2canvas-ignore");
+        }
+        n = n.parentElement;
+      }
+      return () => {
+        stripped.forEach((el) => {
+          try {
+            el.setAttribute("data-html2canvas-ignore", "true");
+          } catch (_) {}
+        });
+      };
+    }
+
     function downloadBlob(blob, name) {
       if (!blob) throw new Error("无可下载内容");
       const url = URL.createObjectURL(blob);
@@ -6112,6 +6135,37 @@
       a.click();
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 2000);
+    }
+
+    /**
+     * 异步栅格化后用户手势可能已失效；优先 File System Access 落盘（点下载时先弹选路径）。
+     * @returns {Promise<FileSystemFileHandle|null>}
+     */
+    async function pickSaveHandleForImage(name, mime, ext) {
+      if (typeof window.showSaveFilePicker !== "function") return null;
+      try {
+        return await window.showSaveFilePicker({
+          suggestedName: name,
+          types: [
+            {
+              description: "Image",
+              accept: { [mime]: ["." + ext] },
+            },
+          ],
+        });
+      } catch (err) {
+        if (err && (err.name === "AbortError" || err.name === "NotAllowedError")) throw err;
+        return null;
+      }
+    }
+
+    async function writeBlobToFileHandle(handle, blob) {
+      const writable = await handle.createWritable();
+      try {
+        await writable.write(blob);
+      } finally {
+        await writable.close();
+      }
     }
 
     function themeVars() {
@@ -8979,9 +9033,42 @@
      * Mermaid 常用 foreignObject，drawImage(SVG→img) 会污染 canvas；
      * 离屏挂 DOM 后走 html2canvas（站内已有 vendor）。
      */
-    async function rasterizeSvgMarkupHtml2Canvas(svgMarkup, mime, scale = 2) {
+    async function runHtml2Canvas(el, mime, scale, timeoutLabel) {
       await ensureVendor("html2canvas");
       if (typeof window.html2canvas !== "function") throw new Error("截图库加载失败");
+      if (!el) throw new Error("无可截取内容");
+      // dialog 带 data-html2canvas-ignore：不摘掉则克隆时整棵（含截图节点）被跳过
+      const restoreIgnore = suspendCaptureIgnore(el);
+      try {
+        const canvas = await withExportTimeout(
+          window.html2canvas(el, {
+            backgroundColor: mime === "image/jpeg" ? "#ffffff" : "#ffffff",
+            scale,
+            logging: false,
+            useCORS: true,
+            // 只渲染目标子树，避免拍到整个 lightbox 壳
+            ignoreElements: (node) => {
+              if (!node || node === el) return false;
+              if (el.contains(node)) return false;
+              // 仍需保留通往 el 的祖先链，否则克隆不到目标
+              if (typeof node.contains === "function" && node.contains(el)) return false;
+              return true;
+            },
+          }),
+          20000,
+          timeoutLabel || "截图超时，请重试"
+        );
+        if (!canvas || canvas.width < 2 || canvas.height < 2) {
+          throw new Error("截图像素为空");
+        }
+        const quality = mime === "image/png" ? undefined : 0.92;
+        return await canvasToBlobOrThrow(canvas, mime, quality);
+      } finally {
+        restoreIgnore();
+      }
+    }
+
+    async function rasterizeSvgMarkupHtml2Canvas(svgMarkup, mime, scale = 2) {
       const holder = document.createElement("div");
       holder.style.cssText =
         "position:fixed;left:-100000px;top:0;pointer-events:none;background:#ffffff;";
@@ -8995,18 +9082,7 @@
       const host = nonInertMountHost();
       host.appendChild(holder);
       try {
-        const canvas = await withExportTimeout(
-          window.html2canvas(holder, {
-            backgroundColor: mime === "image/jpeg" ? "#ffffff" : null,
-            scale,
-            logging: false,
-            useCORS: true,
-          }),
-          20000,
-          "图表截图超时，请重试或改下 SVG"
-        );
-        const quality = mime === "image/png" ? undefined : 0.92;
-        return await canvasToBlobOrThrow(canvas, mime, quality);
+        return await runHtml2Canvas(holder, mime, scale, "图表截图超时，请重试或改下 SVG");
       } finally {
         holder.remove();
       }
@@ -9319,8 +9395,6 @@
 
       /** 代码/表格宿主 → 位图（去掉缩放 transform，离屏白底截图） */
       async function rasterizeLightboxDom(el, mime, scale = 2) {
-        await ensureVendor("html2canvas");
-        if (typeof window.html2canvas !== "function") throw new Error("截图库加载失败");
         if (!el) throw new Error("无可截取内容");
         const clone = el.cloneNode(true);
         clone.removeAttribute("hidden");
@@ -9330,21 +9404,10 @@
         holder.style.cssText =
           "position:fixed;left:-100000px;top:0;pointer-events:none;padding:16px;background:#ffffff;color:#111111;";
         holder.appendChild(clone);
-        // 同图表：勿挂 inert body
+        // 同图表：勿挂 inert body；并 suspend ignore
         nonInertMountHost().appendChild(holder);
         try {
-          const canvas = await withExportTimeout(
-            window.html2canvas(holder, {
-              backgroundColor: "#ffffff",
-              scale,
-              logging: false,
-              useCORS: true,
-            }),
-            20000,
-            "截图超时，请重试"
-          );
-          const quality = mime === "image/png" ? undefined : 0.92;
-          return await canvasToBlobOrThrow(canvas, mime, quality);
+          return await runHtml2Canvas(holder, mime, scale, "截图超时，请重试");
         } finally {
           holder.remove();
         }
@@ -9706,22 +9769,51 @@
             return;
           }
           const ext = fmt === "jpeg" ? "jpg" : fmt;
-          const name = `${exportBaseName || (previewMode === "code" ? "code" : previewMode === "table" ? "table" : "image")}.${ext}`;
+          const name = `${exportBaseName || (previewMode === "code" ? "code" : previewMode === "table" ? "table" : previewMode === "svg" ? "mermaid-chart" : "image")}.${ext}`;
+          const mime = fmt === "jpeg" ? "image/jpeg" : fmt === "webp" ? "image/webp" : "image/png";
+          // 异步栅格化会丢掉用户手势：先弹保存对话框（若支持），再截图写入
+          let saveHandle = null;
+          try {
+            saveHandle = await pickSaveHandleForImage(name, mime, ext);
+          } catch (err) {
+            if (err && err.name === "AbortError") {
+              if (dlWrap) dlWrap.open = false;
+              return;
+            }
+            // NotAllowedError / 不支持：继续走 <a download>
+            saveHandle = null;
+          }
           lightboxExporting = true;
           setLightboxExportUi(true, "导出中…");
           // 最佳质量（scale:2）可能要几秒：立刻给反馈，避免以为卡死
           toast("正在导出高清图，大图可能需要几秒…");
-          const mime = fmt === "jpeg" ? "image/jpeg" : fmt === "webp" ? "image/webp" : "image/png";
           let blob = null;
-          if (markupSnapshot) {
+          if (markupSnapshot || previewMode === "svg") {
             let lastErr = null;
-            try {
-              blob = await rasterizeSvgMarkupHtml2Canvas(markupSnapshot, mime);
-            } catch (err) {
-              lastErr = err;
-              blob = null;
+            // 1) 优先拍 lightbox 里已渲染的活 SVG（foreignObject 已是 DOM）
+            if (previewMode === "svg" && svgHost && !svgHost.hidden && svgHost.querySelector("svg")) {
+              const prevTf = svgHost.style.transform;
+              svgHost.style.transform = "none";
+              try {
+                blob = await runHtml2Canvas(svgHost, mime, 2, "图表截图超时，请重试或改下 SVG");
+              } catch (err) {
+                lastErr = err;
+                blob = null;
+              } finally {
+                svgHost.style.transform = prevTf;
+              }
             }
-            if (!blob) {
+            // 2) 离屏灌 markup 再截（须 suspend dialog 的 html2canvas-ignore）
+            if (!blob && markupSnapshot) {
+              try {
+                blob = await rasterizeSvgMarkupHtml2Canvas(markupSnapshot, mime);
+              } catch (err) {
+                lastErr = err;
+                blob = null;
+              }
+            }
+            // 3) dataURL→img→canvas（无 foreignObject 的图可用）
+            if (!blob && markupSnapshot) {
               try {
                 blob = await withExportTimeout(
                   rasterizeSvgMarkup(markupSnapshot, mime),
@@ -9756,7 +9848,11 @@
             blob = await rasterizeImgElement(imgEl, mime);
           }
           if (!blob) throw new Error("浏览器无法编码该格式");
-          downloadBlob(blob, name);
+          if (saveHandle) {
+            await writeBlobToFileHandle(saveHandle, blob);
+          } else {
+            downloadBlob(blob, name);
+          }
           toast(`已下载 ${name}`);
           if (dlWrap) dlWrap.open = false;
         } catch (err) {
