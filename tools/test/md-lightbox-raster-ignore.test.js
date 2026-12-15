@@ -66,10 +66,10 @@ t("MDM：runHtml2Canvas 会 suspend ignore + 校验像素", () => {
   assert.ok(fn.includes("ignoreElements"));
 });
 
-t("MDM：图片格式先 pickSaveHandle，再栅格化写入", () => {
+t("MDM：图片格式栅格化后 downloadBlob，不拦在 FilePicker", () => {
   const exp = mdm.slice(mdm.indexOf("async function exportLightbox"), mdm.indexOf("els.preview.addEventListener(\"click\""));
-  assert.ok(exp.includes("pickSaveHandleForImage"));
-  assert.ok(exp.includes("writeBlobToFileHandle") || exp.includes("createWritable"));
+  assert.ok(!/await pickSaveHandleForImage/.test(exp));
+  assert.ok(exp.includes("downloadBlob(blob, name)"));
   assert.ok(exp.includes("captureLightboxVisual(svgHost") || exp.includes("runHtml2Canvas"));
   // SVG 同步分支仍在，勿改坏
   assert.ok(exp.includes('fmt === "svg"'));
@@ -80,9 +80,10 @@ t("MDM：lightbox 仍带 html2canvas-ignore（整页导出用）", () => {
   assert.ok(mdm.includes('dlg.setAttribute("data-html2canvas-ignore", "true")'));
 });
 
-t("mdread：图片导出 suspend ignore + showSaveFilePicker", () => {
+t("mdread：图片导出 suspend ignore，且不用 showSaveFilePicker", () => {
   assert.ok(mdread.includes("function suspendCaptureIgnore"));
-  assert.ok(mdread.includes("showSaveFilePicker"));
+  const exp = mdread.slice(mdread.indexOf("async function exportFmt"), mdread.indexOf("async function materializeImgSrcBlob"));
+  assert.ok(!exp.includes("showSaveFilePicker"));
   assert.ok(mdread.includes("截图像素为空"));
 });
 

@@ -6125,14 +6125,19 @@
 
     function downloadBlob(blob, name) {
       if (!blob) throw new Error("无可下载内容");
+      if (typeof navigator !== "undefined" && typeof navigator.msSaveOrOpenBlob === "function") {
+        navigator.msSaveOrOpenBlob(blob, name || "download.bin");
+        return;
+      }
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
       a.download = name || "download.bin";
+      a.rel = "noopener";
       // modal <dialog> 打开时 body 为 inert：挂 body 再 a.click() 会静默失败
       const host = nonInertMountHost();
       host.appendChild(a);
-      a.click();
+      a.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, view: window }));
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 2000);
     }
@@ -9135,7 +9140,8 @@
     }
 
     /**
-     * 按 lightbox 所见克隆再截：保留舞台背景/字体/主题，不改活节点定位（勿清 transform 破坏居中）。
+     * 按 lightbox 所见克隆再截：背景用 dialog 面板色（stage 半透明不能当底）；
+     * 图表优先克隆 SVG 本体并按天然尺寸铺满，避免多余 padding / 改活节点 transform。
      * @param {HTMLElement} el
      * @param {string} mime
      * @param {{ scale?: number, stageEl?: HTMLElement|null, padding?: number, label?: string }} [opts]
@@ -9143,29 +9149,75 @@
     async function captureLightboxVisual(el, mime, opts = {}) {
       if (!el) throw new Error("无可截取内容");
       const scale = opts.scale || 2;
+      const dlg = el.closest?.("dialog") || document.querySelector("dialog[open]");
       const stageEl = opts.stageEl || el.closest?.(".mdm-lightbox-stage") || el;
-      const pad = opts.padding != null ? opts.padding : 16;
-      const bg = resolveCaptureBg(stageEl, mime);
+      // 用户所见底色是 dialog 面板；stage 多为半透明叠层
+      const bg = resolveCaptureBg(dlg || stageEl || el, mime);
+      const svg =
+        (el.tagName && String(el.tagName).toLowerCase() === "svg" ? el : null) ||
+        el.querySelector?.("svg") ||
+        null;
+      const source = svg || el;
       let color = "#e6edf3";
       let fontFamily = "ui-sans-serif, system-ui, sans-serif";
       let fontSize = "16px";
       let lineHeight = "1.5";
+      let padCss = "0px";
       try {
         const cs = getComputedStyle(el);
         color = cs.color || color;
         fontFamily = cs.fontFamily || fontFamily;
         fontSize = cs.fontSize || fontSize;
         lineHeight = cs.lineHeight || lineHeight;
+        if (!svg) padCss = cs.padding || "16px";
       } catch (_) {}
+      if (opts.padding != null && !svg) padCss = `${opts.padding}px`;
+
+      let w = 0;
+      let h = 0;
+      if (svg) {
+        try {
+          const bb = svg.getBBox?.();
+          if (bb && bb.width && bb.height) {
+            w = bb.width;
+            h = bb.height;
+          }
+        } catch (_) {}
+        if ((!w || !h) && typeof measureSvgSize === "function") {
+          const sz = measureSvgSize(svg);
+          w = sz.w;
+          h = sz.h;
+        }
+        if (!w || !h) {
+          const r = svg.getBoundingClientRect();
+          w = r.width;
+          h = r.height;
+        }
+      } else {
+        const r = el.getBoundingClientRect();
+        w = r.width;
+        h = r.height;
+      }
+      w = Math.max(1, Math.round(w));
+      h = Math.max(1, Math.round(h));
+
       const holder = document.createElement("div");
       holder.style.cssText =
-        `position:fixed;left:-100000px;top:0;pointer-events:none;padding:${pad}px;` +
-        `background:${bg};color:${color};font-family:${fontFamily};font-size:${fontSize};line-height:${lineHeight};`;
-      const clone = el.cloneNode(true);
+        `position:fixed;left:-100000px;top:0;pointer-events:none;margin:0;padding:${svg ? "0" : padCss};` +
+        `background:${bg};color:${color};font-family:${fontFamily};font-size:${fontSize};line-height:${lineHeight};` +
+        (svg ? `width:${w}px;height:${h}px;overflow:hidden;` : "display:inline-block;");
+      const clone = source.cloneNode(true);
       clone.removeAttribute("hidden");
-      clone.style.cssText =
-        "position:static;transform:none;left:auto;top:auto;right:auto;bottom:auto;margin:0;max-width:none;max-height:none;display:block;";
-      inlineComputedStylesForCapture(el, clone);
+      if (svg && clone.tagName && String(clone.tagName).toLowerCase() === "svg") {
+        clone.setAttribute("width", String(w));
+        clone.setAttribute("height", String(h));
+        clone.style.cssText =
+          "display:block;width:100%;height:100%;max-width:none;max-height:none;transform:none;margin:0;";
+      } else {
+        clone.style.cssText =
+          "position:static;transform:none;left:auto;top:auto;right:auto;bottom:auto;margin:0;max-width:none;max-height:none;display:block;";
+      }
+      inlineComputedStylesForCapture(source, clone);
       holder.appendChild(clone);
       nonInertMountHost().appendChild(holder);
       try {
@@ -9891,18 +9943,7 @@
           const ext = fmt === "jpeg" ? "jpg" : fmt;
           const name = `${exportBaseName || (previewMode === "code" ? "code" : previewMode === "table" ? "table" : previewMode === "svg" ? "mermaid-chart" : "image")}.${ext}`;
           const mime = fmt === "jpeg" ? "image/jpeg" : fmt === "webp" ? "image/webp" : "image/png";
-          // 异步栅格化会丢掉用户手势：先弹保存对话框（若支持），再截图写入
-          let saveHandle = null;
-          try {
-            saveHandle = await pickSaveHandleForImage(name, mime, ext);
-          } catch (err) {
-            if (err && err.name === "AbortError") {
-              if (dlWrap) dlWrap.open = false;
-              return;
-            }
-            // NotAllowedError / 不支持：继续走 <a download>
-            saveHandle = null;
-          }
+          // 直接 blob 下载：弹层内另开系统保存框易失败/取消后像「无法下载」
           lightboxExporting = true;
           setLightboxExportUi(true, "导出中…");
           // 最佳质量（scale:2）可能要几秒：立刻给反馈，避免以为卡死
@@ -9969,11 +10010,7 @@
             blob = await rasterizeImgElement(imgEl, mime);
           }
           if (!blob) throw new Error("浏览器无法编码该格式");
-          if (saveHandle) {
-            await writeBlobToFileHandle(saveHandle, blob);
-          } else {
-            downloadBlob(blob, name);
-          }
+          downloadBlob(blob, name);
           toast(`已下载 ${name}`);
           if (dlWrap) dlWrap.open = false;
         } catch (err) {

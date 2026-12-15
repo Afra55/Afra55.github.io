@@ -30,7 +30,7 @@ t("pure：captureBackgroundColor 半透明叠 fallback", () => {
   );
 });
 
-t("MDM：captureLightboxVisual 克隆所见 + 主题背景 + FO", () => {
+t("MDM：captureLightboxVisual 克隆所见 + dialog 背景 + FO", () => {
   assert.ok(mdm.includes("function captureLightboxVisual"));
   assert.ok(mdm.includes("function inlineComputedStylesForCapture"));
   assert.ok(mdm.includes("function resolveCaptureBg"));
@@ -42,6 +42,7 @@ t("MDM：captureLightboxVisual 克隆所见 + 主题背景 + FO", () => {
   );
   assert.ok(cap.includes("inlineComputedStylesForCapture"));
   assert.ok(cap.includes("resolveCaptureBg"));
+  assert.ok(cap.includes("dialog"));
   assert.ok(!/background:#ffffff;color:#111111/.test(cap));
 });
 
@@ -67,7 +68,7 @@ t("mdread：rasterize 对齐背景并 inline 样式", () => {
   assert.ok(mdread.includes("function resolveCaptureBg"));
   assert.ok(mdread.includes("function inlineComputedStylesForCapture"));
   assert.ok(mdread.includes("foreignObjectRendering"));
-  assert.ok(mdread.includes("rasterizeDomAsImage(host, mime, 2, stage)"));
+  assert.ok(mdread.includes("rasterizeDomAsImage(liveSvg") || mdread.includes("rasterizeDomAsImage(host, mime, 2, dlg)"));
 });
 
 console.log(`md-lightbox-export-parity.test.js: ${n} passed`);
