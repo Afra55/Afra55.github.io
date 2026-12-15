@@ -6056,6 +6056,50 @@
     }
 
     // ---- export ----
+    /** modal dialog 打开时 body inert：下载 / 离屏截图都须挂进 dialog */
+    function nonInertMountHost() {
+      return (
+        (typeof MP.offscreenCaptureHost === "function"
+          ? MP.offscreenCaptureHost(document)
+          : typeof MP.downloadAnchorHost === "function"
+            ? MP.downloadAnchorHost(document)
+            : null) ||
+        document.querySelector("dialog[open]") ||
+        document.body
+      );
+    }
+
+    function withExportTimeout(promise, ms, label) {
+      if (typeof MP.withTimeout === "function") return MP.withTimeout(promise, ms, label);
+      const t = Math.max(1, Number(ms) || 20000);
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(label || `操作超时（${t}ms）`)), t);
+        Promise.resolve(promise).then(
+          (v) => {
+            clearTimeout(timer);
+            resolve(v);
+          },
+          (e) => {
+            clearTimeout(timer);
+            reject(e);
+          }
+        );
+      });
+    }
+
+    function canvasToBlobOrThrow(canvas, mime, quality) {
+      return new Promise((resolve, reject) => {
+        try {
+          canvas.toBlob((b) => {
+            if (!b) reject(new Error("浏览器无法编码该格式"));
+            else resolve(b);
+          }, mime, quality);
+        } catch (err) {
+          reject(err);
+        }
+      });
+    }
+
     function downloadBlob(blob, name) {
       if (!blob) throw new Error("无可下载内容");
       const url = URL.createObjectURL(blob);
@@ -6063,10 +6107,7 @@
       a.href = url;
       a.download = name || "download.bin";
       // modal <dialog> 打开时 body 为 inert：挂 body 再 a.click() 会静默失败
-      const host =
-        (typeof MP.downloadAnchorHost === "function" ? MP.downloadAnchorHost(document) : null) ||
-        document.querySelector("dialog[open]") ||
-        document.body;
+      const host = nonInertMountHost();
       host.appendChild(a);
       a.click();
       a.remove();
@@ -8950,16 +8991,22 @@
           ? MP.stripXmlDeclaration(svgMarkup)
           : String(svgMarkup || "").replace(/^\s*<\?xml[^?]*\?>\s*/i, "");
       holder.innerHTML = html;
-      document.body.appendChild(holder);
+      // lightbox 打开时 body inert：挂 body 会让 html2canvas 永久挂起
+      const host = nonInertMountHost();
+      host.appendChild(holder);
       try {
-        const canvas = await window.html2canvas(holder, {
-          backgroundColor: mime === "image/jpeg" ? "#ffffff" : null,
-          scale,
-          logging: false,
-          useCORS: true,
-        });
+        const canvas = await withExportTimeout(
+          window.html2canvas(holder, {
+            backgroundColor: mime === "image/jpeg" ? "#ffffff" : null,
+            scale,
+            logging: false,
+            useCORS: true,
+          }),
+          20000,
+          "图表截图超时，请重试或改下 SVG"
+        );
         const quality = mime === "image/png" ? undefined : 0.92;
-        return await new Promise((resolve) => canvas.toBlob(resolve, mime, quality));
+        return await canvasToBlobOrThrow(canvas, mime, quality);
       } finally {
         holder.remove();
       }
@@ -8984,13 +9031,7 @@
         throw new Error(`画布绘制失败：${err.message || err}`);
       }
       const quality = mime === "image/png" ? undefined : 0.92;
-      return await new Promise((resolve, reject) => {
-        try {
-          canvas.toBlob((b) => resolve(b), mime, quality);
-        } catch (err) {
-          reject(err);
-        }
-      });
+      return await canvasToBlobOrThrow(canvas, mime, quality);
     }
 
     /**
@@ -9289,16 +9330,21 @@
         holder.style.cssText =
           "position:fixed;left:-100000px;top:0;pointer-events:none;padding:16px;background:#ffffff;color:#111111;";
         holder.appendChild(clone);
-        document.body.appendChild(holder);
+        // 同图表：勿挂 inert body
+        nonInertMountHost().appendChild(holder);
         try {
-          const canvas = await window.html2canvas(holder, {
-            backgroundColor: "#ffffff",
-            scale,
-            logging: false,
-            useCORS: true,
-          });
+          const canvas = await withExportTimeout(
+            window.html2canvas(holder, {
+              backgroundColor: "#ffffff",
+              scale,
+              logging: false,
+              useCORS: true,
+            }),
+            20000,
+            "截图超时，请重试"
+          );
           const quality = mime === "image/png" ? undefined : 0.92;
-          return await new Promise((resolve) => canvas.toBlob(resolve, mime, quality));
+          return await canvasToBlobOrThrow(canvas, mime, quality);
         } finally {
           holder.remove();
         }
@@ -9668,15 +9714,27 @@
           const mime = fmt === "jpeg" ? "image/jpeg" : fmt === "webp" ? "image/webp" : "image/png";
           let blob = null;
           if (markupSnapshot) {
+            let lastErr = null;
             try {
               blob = await rasterizeSvgMarkupHtml2Canvas(markupSnapshot, mime);
-            } catch (_) {
+            } catch (err) {
+              lastErr = err;
+              blob = null;
+            }
+            if (!blob) {
               try {
-                if (imgEl.naturalWidth) blob = await rasterizeImgElement(imgEl, mime);
-                if (!blob) blob = await rasterizeSvgMarkup(markupSnapshot, mime);
+                blob = await withExportTimeout(
+                  rasterizeSvgMarkup(markupSnapshot, mime),
+                  12000,
+                  "SVG 栅格化超时"
+                );
               } catch (err2) {
-                throw err2;
+                lastErr = err2;
+                blob = null;
               }
+            }
+            if (!blob) {
+              throw lastErr || new Error("图表无法导出为图片");
             }
           } else if (previewMode === "code" || previewMode === "table") {
             const layer = previewMode === "code" ? codeHost : tableHost;

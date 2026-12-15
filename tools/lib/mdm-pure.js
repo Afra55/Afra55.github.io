@@ -561,8 +561,10 @@
   }
 
   /**
-   * 触发本地下载时的挂载点：modal `<dialog open>` 会把 body 设为 inert，
-   * `<a download>` 挂到 body 上再 click 会静默失败，须挂进打开的 dialog。
+   * 非 inert 挂载点：modal `<dialog open>` 会把 body 设为 inert。
+   * - `<a download>` 挂 body 再 click → 静默失败
+   * - html2canvas 挂 body → 常永久挂起（「导出中」卡住）
+   * 须挂进打开的 dialog。
    * @param {Document} [doc]
    * @returns {Element}
    */
@@ -570,6 +572,35 @@
     const d = doc || (typeof document !== "undefined" ? document : null);
     if (!d) return null;
     return d.querySelector("dialog[open]") || d.body || null;
+  }
+
+  /** @deprecated 同 downloadAnchorHost；语义更贴截图挂载 */
+  function offscreenCaptureHost(doc) {
+    return downloadAnchorHost(doc);
+  }
+
+  /**
+   * Promise 超时；用于 html2canvas 等可能永不 resolve 的路径。
+   * @param {Promise<any>} promise
+   * @param {number} [ms=20000]
+   * @param {string} [label]
+   */
+  function withTimeout(promise, ms, label) {
+    const t = Math.max(1, Number(ms) || 20000);
+    const msg = String(label || `操作超时（${t}ms）`);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(msg)), t);
+      Promise.resolve(promise).then(
+        (v) => {
+          clearTimeout(timer);
+          resolve(v);
+        },
+        (e) => {
+          clearTimeout(timer);
+          reject(e);
+        }
+      );
+    });
   }
 
   /** 去掉 SVG 的 XML 声明，便于作为 HTML 片段 innerHTML（html2canvas 离屏挂载） */
@@ -652,6 +683,8 @@
     joinDocPath,
     isMermaidSvgTextHit,
     downloadAnchorHost,
+    offscreenCaptureHost,
+    withTimeout,
     stripXmlDeclaration,
     guessImageDownloadName,
     measureSvgExportSize,

@@ -187,6 +187,40 @@
       .join("");
   }
 
+  function nonInertMountHost() {
+    return document.querySelector("dialog[open]") || document.body;
+  }
+
+  function withExportTimeout(promise, ms, label) {
+    const t = Math.max(1, Number(ms) || 20000);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(label || `操作超时（${t}ms）`)), t);
+      Promise.resolve(promise).then(
+        (v) => {
+          clearTimeout(timer);
+          resolve(v);
+        },
+        (e) => {
+          clearTimeout(timer);
+          reject(e);
+        }
+      );
+    });
+  }
+
+  function canvasToBlobOrThrow(canvas, mime, quality) {
+    return new Promise((resolve, reject) => {
+      try {
+        canvas.toBlob((b) => {
+          if (!b) reject(new Error("浏览器无法编码该格式"));
+          else resolve(b);
+        }, mime, quality);
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
   function downloadBlob(blob, name) {
     if (!blob) throw new Error("无可下载内容");
     const url = URL.createObjectURL(blob);
@@ -194,8 +228,7 @@
     a.href = url;
     a.download = name || "download.bin";
     // modal <dialog> 打开时 body 为 inert：须把 <a> 挂进打开的 dialog
-    const host = document.querySelector("dialog[open]") || document.body;
-    host.appendChild(a);
+    nonInertMountHost().appendChild(a);
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 2000);
@@ -353,16 +386,21 @@
     holder.style.cssText =
       "position:fixed;left:-100000px;top:0;pointer-events:none;padding:16px;background:#ffffff;color:#111111;";
     holder.appendChild(clone);
-    document.body.appendChild(holder);
+    // lightbox 打开时 body inert：html2canvas 挂 body 会永久挂起
+    nonInertMountHost().appendChild(holder);
     try {
-      const canvas = await window.html2canvas(holder, {
-        backgroundColor: "#ffffff",
-        scale,
-        logging: false,
-        useCORS: true,
-      });
+      const canvas = await withExportTimeout(
+        window.html2canvas(holder, {
+          backgroundColor: "#ffffff",
+          scale,
+          logging: false,
+          useCORS: true,
+        }),
+        20000,
+        "截图超时，请重试"
+      );
       const quality = mime === "image/png" ? undefined : 0.92;
-      return await new Promise((resolve) => canvas.toBlob(resolve, mime, quality));
+      return await canvasToBlobOrThrow(canvas, mime, quality);
     } finally {
       holder.remove();
     }
