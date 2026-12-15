@@ -9032,20 +9032,32 @@
     /**
      * Mermaid 常用 foreignObject，drawImage(SVG→img) 会污染 canvas；
      * 离屏挂 DOM 后走 html2canvas（站内已有 vendor）。
+     * @param {HTMLElement} el
+     * @param {string} mime
+     * @param {number} [scale=2]
+     * @param {string} [timeoutLabel]
+     * @param {{ backgroundColor?: string|null, foreignObjectRendering?: boolean }} [opts]
      */
-    async function runHtml2Canvas(el, mime, scale, timeoutLabel) {
+    async function runHtml2Canvas(el, mime, scale, timeoutLabel, opts = {}) {
       await ensureVendor("html2canvas");
       if (typeof window.html2canvas !== "function") throw new Error("截图库加载失败");
       if (!el) throw new Error("无可截取内容");
+      const bg =
+        opts.backgroundColor !== undefined
+          ? opts.backgroundColor
+          : mime === "image/jpeg"
+            ? "#ffffff"
+            : "#ffffff";
       // dialog 带 data-html2canvas-ignore：不摘掉则克隆时整棵（含截图节点）被跳过
       const restoreIgnore = suspendCaptureIgnore(el);
       try {
         const canvas = await withExportTimeout(
           window.html2canvas(el, {
-            backgroundColor: mime === "image/jpeg" ? "#ffffff" : "#ffffff",
+            backgroundColor: bg,
             scale,
             logging: false,
             useCORS: true,
+            foreignObjectRendering: Boolean(opts.foreignObjectRendering),
             // 只渲染目标子树，避免拍到整个 lightbox 壳
             ignoreElements: (node) => {
               if (!node || node === el) return false;
@@ -9068,10 +9080,118 @@
       }
     }
 
-    async function rasterizeSvgMarkupHtml2Canvas(svgMarkup, mime, scale = 2) {
+    /** 把预览计算样式打进克隆，避免 html2canvas 丢主题色 / 字号 / FO 文字色 */
+    function inlineComputedStylesForCapture(srcRoot, dstRoot) {
+      if (!srcRoot || !dstRoot) return;
+      const props = [
+        "color",
+        "background-color",
+        "background",
+        "font-family",
+        "font-size",
+        "font-weight",
+        "font-style",
+        "line-height",
+        "letter-spacing",
+        "text-align",
+        "padding",
+        "margin",
+        "border",
+        "border-radius",
+        "opacity",
+        "fill",
+        "stroke",
+        "stroke-width",
+        "white-space",
+      ];
+      const srcNodes = [srcRoot, ...srcRoot.querySelectorAll("*")];
+      const dstNodes = [dstRoot, ...dstRoot.querySelectorAll("*")];
+      const n = Math.min(srcNodes.length, dstNodes.length);
+      for (let i = 0; i < n; i++) {
+        const s = srcNodes[i];
+        const d = dstNodes[i];
+        if (!s || !d || s.tagName !== d.tagName) continue;
+        try {
+          const cs = getComputedStyle(s);
+          for (const p of props) {
+            const v = cs.getPropertyValue(p);
+            if (v) d.style.setProperty(p, v);
+          }
+        } catch (_) {}
+      }
+    }
+
+    function resolveCaptureBg(fromEl, mime) {
+      const fallback =
+        document.documentElement.dataset.themeScheme === "light" ? "#ffffff" : "#0d1117";
+      let raw = "";
+      try {
+        raw = getComputedStyle(fromEl || document.body).backgroundColor || "";
+      } catch (_) {}
+      if (typeof MP.captureBackgroundColor === "function") {
+        return MP.captureBackgroundColor(raw, mime, fallback);
+      }
+      return raw && raw !== "rgba(0, 0, 0, 0)" ? raw : fallback;
+    }
+
+    /**
+     * 按 lightbox 所见克隆再截：保留舞台背景/字体/主题，不改活节点定位（勿清 transform 破坏居中）。
+     * @param {HTMLElement} el
+     * @param {string} mime
+     * @param {{ scale?: number, stageEl?: HTMLElement|null, padding?: number, label?: string }} [opts]
+     */
+    async function captureLightboxVisual(el, mime, opts = {}) {
+      if (!el) throw new Error("无可截取内容");
+      const scale = opts.scale || 2;
+      const stageEl = opts.stageEl || el.closest?.(".mdm-lightbox-stage") || el;
+      const pad = opts.padding != null ? opts.padding : 16;
+      const bg = resolveCaptureBg(stageEl, mime);
+      let color = "#e6edf3";
+      let fontFamily = "ui-sans-serif, system-ui, sans-serif";
+      let fontSize = "16px";
+      let lineHeight = "1.5";
+      try {
+        const cs = getComputedStyle(el);
+        color = cs.color || color;
+        fontFamily = cs.fontFamily || fontFamily;
+        fontSize = cs.fontSize || fontSize;
+        lineHeight = cs.lineHeight || lineHeight;
+      } catch (_) {}
       const holder = document.createElement("div");
       holder.style.cssText =
-        "position:fixed;left:-100000px;top:0;pointer-events:none;background:#ffffff;";
+        `position:fixed;left:-100000px;top:0;pointer-events:none;padding:${pad}px;` +
+        `background:${bg};color:${color};font-family:${fontFamily};font-size:${fontSize};line-height:${lineHeight};`;
+      const clone = el.cloneNode(true);
+      clone.removeAttribute("hidden");
+      clone.style.cssText =
+        "position:static;transform:none;left:auto;top:auto;right:auto;bottom:auto;margin:0;max-width:none;max-height:none;display:block;";
+      inlineComputedStylesForCapture(el, clone);
+      holder.appendChild(clone);
+      nonInertMountHost().appendChild(holder);
+      try {
+        const label = opts.label || "截图超时，请重试";
+        try {
+          // foreignObjectRendering 更接近浏览器 FO 所见（Mermaid 标签）
+          return await runHtml2Canvas(holder, mime, scale, label, {
+            backgroundColor: bg,
+            foreignObjectRendering: true,
+          });
+        } catch (_) {
+          return await runHtml2Canvas(holder, mime, scale, label, {
+            backgroundColor: bg,
+            foreignObjectRendering: false,
+          });
+        }
+      } finally {
+        holder.remove();
+      }
+    }
+
+    async function rasterizeSvgMarkupHtml2Canvas(svgMarkup, mime, scale = 2) {
+      const bg = resolveCaptureBg(document.documentElement, mime);
+      const holder = document.createElement("div");
+      holder.style.cssText =
+        `position:fixed;left:-100000px;top:0;pointer-events:none;padding:16px;background:${bg};`;
       // XML 声明会干扰 HTML 解析；离屏挂载只留 SVG 元素
       const html =
         typeof MP.stripXmlDeclaration === "function"
@@ -9082,7 +9202,17 @@
       const host = nonInertMountHost();
       host.appendChild(holder);
       try {
-        return await runHtml2Canvas(holder, mime, scale, "图表截图超时，请重试或改下 SVG");
+        try {
+          return await runHtml2Canvas(holder, mime, scale, "图表截图超时，请重试或改下 SVG", {
+            backgroundColor: bg,
+            foreignObjectRendering: true,
+          });
+        } catch (_) {
+          return await runHtml2Canvas(holder, mime, scale, "图表截图超时，请重试或改下 SVG", {
+            backgroundColor: bg,
+            foreignObjectRendering: false,
+          });
+        }
       } finally {
         holder.remove();
       }
@@ -9393,24 +9523,14 @@
         throw new Error("无法读取当前图片（blob / data / assets）");
       }
 
-      /** 代码/表格宿主 → 位图（去掉缩放 transform，离屏白底截图） */
+      /** 代码/表格宿主 → 位图（对齐 lightbox 所见主题/字号/背景，勿强制白底黑字） */
       async function rasterizeLightboxDom(el, mime, scale = 2) {
-        if (!el) throw new Error("无可截取内容");
-        const clone = el.cloneNode(true);
-        clone.removeAttribute("hidden");
-        clone.style.cssText =
-          "position:static;transform:none;left:auto;top:auto;margin:0;max-width:none;display:block;";
-        const holder = document.createElement("div");
-        holder.style.cssText =
-          "position:fixed;left:-100000px;top:0;pointer-events:none;padding:16px;background:#ffffff;color:#111111;";
-        holder.appendChild(clone);
-        // 同图表：勿挂 inert body；并 suspend ignore
-        nonInertMountHost().appendChild(holder);
-        try {
-          return await runHtml2Canvas(holder, mime, scale, "截图超时，请重试");
-        } finally {
-          holder.remove();
-        }
+        return captureLightboxVisual(el, mime, {
+          scale,
+          stageEl: stage,
+          padding: 16,
+          label: "截图超时，请重试",
+        });
       }
 
       function showModal() {
@@ -9790,17 +9910,18 @@
           let blob = null;
           if (markupSnapshot || previewMode === "svg") {
             let lastErr = null;
-            // 1) 优先拍 lightbox 里已渲染的活 SVG（foreignObject 已是 DOM）
+            // 1) 克隆 lightbox 所见再截（保留主题/背景/FO 字色；勿改活节点 transform）
             if (previewMode === "svg" && svgHost && !svgHost.hidden && svgHost.querySelector("svg")) {
-              const prevTf = svgHost.style.transform;
-              svgHost.style.transform = "none";
               try {
-                blob = await runHtml2Canvas(svgHost, mime, 2, "图表截图超时，请重试或改下 SVG");
+                blob = await captureLightboxVisual(svgHost, mime, {
+                  scale: 2,
+                  stageEl: stage,
+                  padding: 16,
+                  label: "图表截图超时，请重试或改下 SVG",
+                });
               } catch (err) {
                 lastErr = err;
                 blob = null;
-              } finally {
-                svgHost.style.transform = prevTf;
               }
             }
             // 2) 离屏灌 markup 再截（须 suspend dialog 的 html2canvas-ignore）

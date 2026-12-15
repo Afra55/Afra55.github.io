@@ -604,6 +604,41 @@
   }
 
   /**
+   * 导出截图背景：与预览舞台一致；JPEG / 半透明则叠到 fallback 成不透明色。
+   * @param {string} cssColor getComputedStyle(...).backgroundColor
+   * @param {string} [mime="image/png"]
+   * @param {string} [fallback="#ffffff"]
+   * @returns {string}
+   */
+  function captureBackgroundColor(cssColor, mime, fallback = "#ffffff") {
+    const fb = String(fallback || "#ffffff");
+    const s = String(cssColor || "").trim();
+    if (!s || s === "transparent" || s === "rgba(0, 0, 0, 0)") return fb;
+    const m = s.match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/i);
+    if (!m) return s;
+    const r0 = Number(m[1]);
+    const g0 = Number(m[2]);
+    const b0 = Number(m[3]);
+    const a = m[4] === undefined ? 1 : Number(m[4]);
+    if (!(a > 0)) return fb;
+    if (a >= 0.999) return `rgb(${Math.round(r0)}, ${Math.round(g0)}, ${Math.round(b0)})`;
+    let fr = 255;
+    let fg = 255;
+    let fbB = 255;
+    const hex = fb.match(/^#([0-9a-f]{6})$/i);
+    if (hex) {
+      const n = parseInt(hex[1], 16);
+      fr = (n >> 16) & 255;
+      fg = (n >> 8) & 255;
+      fbB = n & 255;
+    }
+    const r = Math.round(r0 * a + fr * (1 - a));
+    const g = Math.round(g0 * a + fg * (1 - a));
+    const b = Math.round(b0 * a + fbB * (1 - a));
+    return `rgb(${r}, ${g}, ${b})`;
+  }
+
+  /**
    * lightbox dialog 常带 data-html2canvas-ignore（避免整页导出拍到弹层）。
    * 截图节点若挂在 dialog 内，克隆文档时整棵会被跳过 → 图片格式导出空白/失败；
    * 截图前临时摘掉祖先上的 ignore，结束后还原。
@@ -711,6 +746,7 @@
     downloadAnchorHost,
     offscreenCaptureHost,
     withTimeout,
+    captureBackgroundColor,
     suspendHtml2CanvasIgnore,
     stripXmlDeclaration,
     guessImageDownloadName,

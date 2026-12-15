@@ -52,14 +52,16 @@ t("MDM：rasterizeSvgMarkupHtml2Canvas 挂 nonInert + runHtml2Canvas", () => {
   assert.ok(mdm.includes("withExportTimeout") || mdm.includes("withTimeout"));
 });
 
-t("MDM：rasterizeLightboxDom 亦不挂 body", () => {
+t("MDM：rasterizeLightboxDom 走 captureLightboxVisual", () => {
   const fn = mdm.slice(
     mdm.indexOf("async function rasterizeLightboxDom"),
     mdm.indexOf("function showModal")
   );
-  assert.ok(fn.includes("nonInertMountHost"));
-  assert.ok(!/document\.body\.appendChild\(holder\)/.test(fn));
-  assert.ok(fn.includes("runHtml2Canvas"));
+  assert.ok(fn.includes("captureLightboxVisual"));
+  assert.ok(mdm.includes("nonInertMountHost"));
+  assert.ok(!/document\.body\.appendChild\(holder\)/.test(
+    mdm.slice(mdm.indexOf("async function captureLightboxVisual"), mdm.indexOf("async function rasterizeSvgMarkupHtml2Canvas"))
+  ));
 });
 
 t("MDM：图表 PNG 失败有回退且 finally 复位导出中", () => {

@@ -395,37 +395,108 @@
     };
   }
 
-  async function rasterizeDomAsImage(el, mime, scale = 2) {
+  function resolveCaptureBg(fromEl, mime) {
+    const fallback =
+      document.documentElement.dataset.themeScheme === "light" ? "#ffffff" : "#0d1117";
+    let raw = "";
+    try {
+      raw = getComputedStyle(fromEl || document.body).backgroundColor || "";
+    } catch (_) {}
+    if (!raw || raw === "transparent" || raw === "rgba(0, 0, 0, 0)") return fallback;
+    const m = raw.match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/i);
+    if (!m) return raw;
+    const a = m[4] === undefined ? 1 : Number(m[4]);
+    if (!(a > 0)) return fallback;
+    if (a >= 0.999) return `rgb(${Math.round(+m[1])}, ${Math.round(+m[2])}, ${Math.round(+m[3])})`;
+    const r = Math.round(+m[1] * a + 255 * (1 - a));
+    const g = Math.round(+m[2] * a + 255 * (1 - a));
+    const b = Math.round(+m[3] * a + 255 * (1 - a));
+    return `rgb(${r}, ${g}, ${b})`;
+  }
+
+  function inlineComputedStylesForCapture(srcRoot, dstRoot) {
+    if (!srcRoot || !dstRoot) return;
+    const props = [
+      "color",
+      "background-color",
+      "font-family",
+      "font-size",
+      "font-weight",
+      "line-height",
+      "fill",
+      "stroke",
+    ];
+    const srcNodes = [srcRoot, ...srcRoot.querySelectorAll("*")];
+    const dstNodes = [dstRoot, ...dstRoot.querySelectorAll("*")];
+    const n = Math.min(srcNodes.length, dstNodes.length);
+    for (let i = 0; i < n; i++) {
+      const s = srcNodes[i];
+      const d = dstNodes[i];
+      if (!s || !d || s.tagName !== d.tagName) continue;
+      try {
+        const cs = getComputedStyle(s);
+        for (const p of props) {
+          const v = cs.getPropertyValue(p);
+          if (v) d.style.setProperty(p, v);
+        }
+      } catch (_) {}
+    }
+  }
+
+  async function rasterizeDomAsImage(el, mime, scale = 2, bgFrom) {
     const ok = await ensureHtml2Canvas();
     if (!ok) throw new Error("截图库加载失败");
+    const bg = resolveCaptureBg(bgFrom || el, mime);
+    let color = "#e6edf3";
+    let fontFamily = "sans-serif";
+    let fontSize = "16px";
+    try {
+      const cs = getComputedStyle(el);
+      color = cs.color || color;
+      fontFamily = cs.fontFamily || fontFamily;
+      fontSize = cs.fontSize || fontSize;
+    } catch (_) {}
     const clone = el.cloneNode(true);
     clone.style.cssText =
       "position:static;transform:none;left:auto;top:auto;margin:0;max-width:none;display:block;";
+    inlineComputedStylesForCapture(el, clone);
     const holder = document.createElement("div");
     holder.style.cssText =
-      "position:fixed;left:-100000px;top:0;pointer-events:none;padding:16px;background:#ffffff;color:#111111;";
+      `position:fixed;left:-100000px;top:0;pointer-events:none;padding:16px;background:${bg};` +
+      `color:${color};font-family:${fontFamily};font-size:${fontSize};`;
     holder.appendChild(clone);
     // lightbox 打开时 body inert：html2canvas 挂 body 会永久挂起
     const host = nonInertMountHost();
     host.appendChild(holder);
     const restoreIgnore = suspendCaptureIgnore(holder);
+    const h2cOpts = (foreignObjectRendering) => ({
+      backgroundColor: bg,
+      scale,
+      logging: false,
+      useCORS: true,
+      foreignObjectRendering,
+      ignoreElements: (node) => {
+        if (!node || node === holder) return false;
+        if (holder.contains(node)) return false;
+        if (typeof node.contains === "function" && node.contains(holder)) return false;
+        return true;
+      },
+    });
     try {
-      const canvas = await withExportTimeout(
-        window.html2canvas(holder, {
-          backgroundColor: "#ffffff",
-          scale,
-          logging: false,
-          useCORS: true,
-          ignoreElements: (node) => {
-            if (!node || node === holder) return false;
-            if (holder.contains(node)) return false;
-            if (typeof node.contains === "function" && node.contains(holder)) return false;
-            return true;
-          },
-        }),
-        20000,
-        "截图超时，请重试"
-      );
+      let canvas;
+      try {
+        canvas = await withExportTimeout(
+          window.html2canvas(holder, h2cOpts(true)),
+          20000,
+          "截图超时，请重试"
+        );
+      } catch (_) {
+        canvas = await withExportTimeout(
+          window.html2canvas(holder, h2cOpts(false)),
+          20000,
+          "截图超时，请重试"
+        );
+      }
       if (!canvas || canvas.width < 2 || canvas.height < 2) throw new Error("截图像素为空");
       const quality = mime === "image/png" ? undefined : 0.92;
       return await canvasToBlobOrThrow(canvas, mime, quality);
@@ -705,20 +776,18 @@
         toast?.("正在导出图片…");
         let blob = null;
         if (mode === "svg" && payload.svg) {
-          // 优先拍已渲染宿主；失败再离屏灌 markup
-          const prevTf = host.style.transform;
-          host.style.transform = "none";
+          // 克隆宿主所见再截（对齐主题）；失败再离屏灌 markup
           try {
-            if (host.querySelector("svg")) blob = await rasterizeDomAsImage(host, mime);
+            if (host.querySelector("svg")) {
+              blob = await rasterizeDomAsImage(host, mime, 2, stage);
+            }
           } catch (_) {
             blob = null;
-          } finally {
-            host.style.transform = prevTf;
           }
           if (!blob) {
             const wrap = document.createElement("div");
             wrap.innerHTML = String(payload.svg || "").replace(/^\s*<\?xml[^?]*\?>\s*/i, "");
-            blob = await rasterizeDomAsImage(wrap, mime);
+            blob = await rasterizeDomAsImage(wrap, mime, 2, stage || document.documentElement);
           }
         } else if (mode === "img" && payload.src) {
           const img = host.querySelector("img") || Object.assign(new Image(), { src: payload.src });
