@@ -55,6 +55,97 @@
     return normalizeImportFolderTagName(parts[0], opts);
   }
 
+  /** 库内扫描 / 导入时跳过的系统目录名（大小写不敏感） */
+  const MDM_SKIP_SCAN_DIRS = new Set([
+    ".trash",
+    ".history",
+    "assets",
+    ".git",
+    "node_modules",
+    ".obsidian",
+    ".cursor",
+    "__macosx",
+  ]);
+
+  /** 重新扫描默认最大深度（根=0）；防异常深链 */
+  const MDM_RESCAN_MAX_DEPTH = 32;
+
+  function isMdmSkippedScanDir(name) {
+    const n = String(name || "").trim().toLowerCase();
+    return Boolean(n) && MDM_SKIP_SCAN_DIRS.has(n);
+  }
+
+  function isMdmMarkdownFileName(name, indexFile) {
+    const n = String(name || "");
+    if (!n || (indexFile && n === indexFile)) return false;
+    return /\.(md|markdown)$/i.test(n);
+  }
+
+  /**
+   * 导入相对路径是否应跳过：根文件夹名之后的任一目录段属于系统目录。
+   * webkitRelativePath 形如 `选中夹/子/a.md`，首段是选中夹名，不当作跳过目录。
+   */
+  function shouldSkipImportRelPath(relPath) {
+    const parts = String(relPath || "")
+      .replace(/\\/g, "/")
+      .replace(/^\/+/, "")
+      .split("/")
+      .filter((p) => p && p !== "." && p !== "..");
+    if (parts.length < 2) return false;
+    // 中间目录段（不含根夹名、不含文件名）
+    return parts.slice(1, -1).some((p) => isMdmSkippedScanDir(p));
+  }
+
+  /**
+   * 把相对路径规整为 posix 段；拒绝穿越。空 / 非法返回 null。
+   * @returns {string[]|null}
+   */
+  function splitSafeRelParts(relPath) {
+    const parts = String(relPath || "")
+      .replace(/\\/g, "/")
+      .replace(/^\/+/, "")
+      .split("/")
+      .filter((p) => p && p !== ".");
+    if (!parts.length) return null;
+    if (parts.some((p) => p === ".." || p.includes("\0"))) return null;
+    return parts;
+  }
+
+  /** .history 子目录名：斜杠换成 __，避免嵌套文档炸目录 API */
+  function histDirKeyFromFileName(fileName) {
+    const parts = splitSafeRelParts(fileName);
+    if (!parts) return "";
+    return parts.join("__");
+  }
+
+  /**
+   * 从「虚拟目录条目」收集 .md 相对路径（供单测；浏览器侧用 File System Access 递归）。
+   * entries: [{ name, kind: "file"|"directory", children? }]
+   */
+  function collectMdRelPaths(entries, opts) {
+    const o = opts || {};
+    const indexFile = o.indexFile || "mdindex.json";
+    const maxDepth = Number.isFinite(o.maxDepth) ? o.maxDepth : MDM_RESCAN_MAX_DEPTH;
+    const out = [];
+    const walk = (list, prefix, depth) => {
+      if (!Array.isArray(list) || depth > maxDepth) return;
+      for (const ent of list) {
+        if (!ent || !ent.name) continue;
+        const name = String(ent.name);
+        if (ent.kind === "file") {
+          if (isMdmMarkdownFileName(name, indexFile)) {
+            out.push(prefix ? `${prefix}/${name}` : name);
+          }
+        } else if (ent.kind === "directory") {
+          if (isMdmSkippedScanDir(name)) continue;
+          walk(ent.children || [], prefix ? `${prefix}/${name}` : name, depth + 1);
+        }
+      }
+    };
+    walk(entries || [], "", 0);
+    return out;
+  }
+
   /** 解析 YAML front-matter（title/tags；head=原始头部） */
   function parseFrontMatter(text) {
     const m = String(text || "").match(/^\uFEFF?---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
@@ -337,13 +428,14 @@
     return { q: rest.toLowerCase(), tags };
   }
 
-  /** 拼出文档在所选文件夹里的完整路径（dir 可为 Windows 或 POSIX 风格） */
+  /** 拼出文档在所选文件夹里的完整路径（dir 可为 Windows 或 POSIX 风格；支持子路径 fileName） */
   function joinDocPath(dir, fileName) {
     const base = String(dir || "").trim().replace(/[\\/]+$/, "");
     const name = String(fileName || "").trim().replace(/^[\\/]+/, "");
     if (!base || !name) return "";
     const sep = base.includes("\\") ? "\\" : "/";
-    return `${base}${sep}${name}`;
+    const rel = sep === "\\" ? name.replace(/\//g, "\\") : name.replace(/\\/g, "/");
+    return `${base}${sep}${rel}`;
   }
 
   /**
@@ -498,6 +590,14 @@
     slugify,
     normalizeImportFolderTagName,
     folderTagFromRelPath,
+    MDM_SKIP_SCAN_DIRS,
+    MDM_RESCAN_MAX_DEPTH,
+    isMdmSkippedScanDir,
+    isMdmMarkdownFileName,
+    shouldSkipImportRelPath,
+    splitSafeRelParts,
+    histDirKeyFromFileName,
+    collectMdRelPaths,
     parseFrontMatter,
     isRelativeRef,
     sanitizeRelPath,

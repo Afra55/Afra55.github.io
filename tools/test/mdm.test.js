@@ -211,6 +211,53 @@ t("folderTagFromRelPath 仅文件夹导入才出标签", () => {
   assert.strictEqual(P.folderTagFromRelPath("默认/x.md"), "默认文件夹");
 });
 
+t("collectMdRelPaths 递归子目录并跳过系统目录", () => {
+  const tree = [
+    { name: "root.md", kind: "file" },
+    { name: "mdindex.json", kind: "file" },
+    { name: "notes", kind: "directory", children: [{ name: "a.md", kind: "file" }, { name: "deep", kind: "directory", children: [{ name: "b.markdown", kind: "file" }] }] },
+    { name: ".trash", kind: "directory", children: [{ name: "gone.md", kind: "file" }] },
+    { name: "assets", kind: "directory", children: [{ name: "readme.md", kind: "file" }] },
+    { name: ".git", kind: "directory", children: [{ name: "x.md", kind: "file" }] },
+    { name: "skipme.txt", kind: "file" },
+  ];
+  assert.deepStrictEqual(P.collectMdRelPaths(tree).sort(), ["notes/a.md", "notes/deep/b.markdown", "root.md"]);
+  assert.strictEqual(P.isMdmSkippedScanDir(".trash"), true);
+  assert.strictEqual(P.isMdmSkippedScanDir("Assets"), true);
+  assert.strictEqual(P.isMdmSkippedScanDir("notes"), false);
+  assert.strictEqual(P.isMdmMarkdownFileName("a.md", "mdindex.json"), true);
+  assert.strictEqual(P.isMdmMarkdownFileName("mdindex.json", "mdindex.json"), false);
+});
+
+t("collectMdRelPaths 深度上限", () => {
+  let node = { name: "leaf.md", kind: "file" };
+  for (let i = 0; i < 5; i += 1) node = { name: `d${i}`, kind: "directory", children: [node] };
+  assert.deepStrictEqual(P.collectMdRelPaths([node], { maxDepth: 3 }), []);
+  assert.ok(P.collectMdRelPaths([node], { maxDepth: 5 }).length === 1);
+});
+
+t("shouldSkipImportRelPath 跳过导入路径中的系统目录", () => {
+  assert.strictEqual(P.shouldSkipImportRelPath("vault/notes/a.md"), false);
+  assert.strictEqual(P.shouldSkipImportRelPath("vault/.trash/a.md"), true);
+  assert.strictEqual(P.shouldSkipImportRelPath("vault/assets/x.md"), true);
+  assert.strictEqual(P.shouldSkipImportRelPath("vault/.git/hooks/x.md"), true);
+  assert.strictEqual(P.shouldSkipImportRelPath("alone.md"), false);
+  // 选中夹本身叫 assets 时不当作跳过（只看中间段）
+  assert.strictEqual(P.shouldSkipImportRelPath("assets/note.md"), false);
+});
+
+t("histDirKeyFromFileName / splitSafeRelParts", () => {
+  assert.strictEqual(P.histDirKeyFromFileName("notes/a.md"), "notes__a.md");
+  assert.strictEqual(P.histDirKeyFromFileName("a.md"), "a.md");
+  assert.strictEqual(P.splitSafeRelParts("../x.md"), null);
+  assert.deepStrictEqual(P.splitSafeRelParts("a/b.md"), ["a", "b.md"]);
+});
+
+t("joinDocPath 支持子路径", () => {
+  assert.strictEqual(P.joinDocPath("D:\\notes", "sub/a.md"), "D:\\notes\\sub\\a.md");
+  assert.strictEqual(P.joinDocPath("/home/me/notes", "sub/a.md"), "/home/me/notes/sub/a.md");
+});
+
 t("mdm.js 导入文件夹自动打文件夹名标签", () => {
   const src = require("fs").readFileSync(path.join(__dirname, "..", "extra-panels", "mdm.js"), "utf8");
   assert.ok(/folderTagFromRelPath/.test(src));
@@ -219,6 +266,17 @@ t("mdm.js 导入文件夹自动打文件夹名标签", () => {
   assert.ok(ingest.includes("folderTagName"));
   assert.ok(ingest.includes("ensureTag(folderTagName)"));
   assert.ok(!/导入不自动建标签/.test(ingest));
+});
+
+t("mdm.js 重新扫描递归子目录；导入跳过系统目录", () => {
+  const src = require("fs").readFileSync(path.join(__dirname, "..", "extra-panels", "mdm.js"), "utf8");
+  assert.ok(/async function listLibraryMdRelPaths/.test(src));
+  assert.ok(/listLibraryMdRelPaths\(state\.dirHandle\)/.test(src));
+  assert.ok(/shouldSkipImportRelPath/.test(src));
+  assert.ok(/webkitdirectory/.test(require("fs").readFileSync(path.join(__dirname, "..", "panels", "mdm.html"), "utf8")));
+  const rescan = src.slice(src.indexOf("async function rescanFolder"), src.indexOf("async function buildLibraryZip"));
+  assert.ok(rescan.includes("listLibraryMdRelPaths"));
+  assert.ok(!/for await \(const \[name, handle\] of state\.dirHandle\.entries\(\)\)/.test(rescan));
 });
 
 t("isMermaidSvgTextHit：文字节点不拖动画布", () => {

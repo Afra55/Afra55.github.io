@@ -508,9 +508,77 @@
       }
     }
 
+    /** 相对路径取文件句柄（支持子目录；create 时顺带建中间目录） */
+    async function resolveRelFileHandle(rel, opts = {}) {
+      const create = opts.create === true;
+      const parts = MP.splitSafeRelParts
+        ? MP.splitSafeRelParts(rel)
+        : String(rel || "")
+            .replace(/\\/g, "/")
+            .split("/")
+            .filter((p) => p && p !== ".");
+      if (!parts || !parts.length || parts.some((p) => p === "..")) throw new Error("非法文档路径");
+      let dir = state.dirHandle;
+      for (let i = 0; i < parts.length - 1; i += 1) {
+        dir = await dir.getDirectoryHandle(parts[i], { create });
+      }
+      return dir.getFileHandle(parts[parts.length - 1], { create });
+    }
+
+    async function removeRelFile(rel) {
+      const parts = MP.splitSafeRelParts
+        ? MP.splitSafeRelParts(rel)
+        : String(rel || "")
+            .replace(/\\/g, "/")
+            .split("/")
+            .filter((p) => p && p !== ".");
+      if (!parts || !parts.length) return;
+      let dir = state.dirHandle;
+      for (let i = 0; i < parts.length - 1; i += 1) {
+        dir = await dir.getDirectoryHandle(parts[i]);
+      }
+      await dir.removeEntry(parts[parts.length - 1]);
+    }
+
+    function histDirKey(fileName) {
+      return MP.histDirKeyFromFileName
+        ? MP.histDirKeyFromFileName(fileName)
+        : String(fileName || "").replace(/[\\/]+/g, "__");
+    }
+
+    function isSkippedScanDir(name) {
+      return MP.isMdmSkippedScanDir
+        ? MP.isMdmSkippedScanDir(name)
+        : /^\.(trash|history|git|obsidian|cursor)$/i.test(name) ||
+            /^(assets|node_modules|__MACOSX)$/i.test(name);
+    }
+
+    function isMarkdownScanName(name) {
+      return MP.isMdmMarkdownFileName
+        ? MP.isMdmMarkdownFileName(name, INDEX_FILE)
+        : /\.(md|markdown)$/i.test(name) && name !== INDEX_FILE;
+    }
+
+    /** 递归列出库内 .md 相对路径（跳过系统目录；有深度上限） */
+    async function listLibraryMdRelPaths(dirHandle, prefix = "", depth = 0) {
+      const maxDepth = Number(MP.MDM_RESCAN_MAX_DEPTH) || 32;
+      const out = [];
+      if (!dirHandle || depth > maxDepth) return out;
+      for await (const [name, handle] of dirHandle.entries()) {
+        if (handle.kind === "file") {
+          if (isMarkdownScanName(name)) out.push(prefix ? `${prefix}/${name}` : name);
+        } else if (handle.kind === "directory") {
+          if (isSkippedScanDir(name)) continue;
+          const sub = await listLibraryMdRelPaths(handle, prefix ? `${prefix}/${name}` : name, depth + 1);
+          out.push(...sub);
+        }
+      }
+      return out;
+    }
+
     async function readDocText(item) {
       if (state.mode === "dir" && state.dirHandle) {
-        const fh = await state.dirHandle.getFileHandle(item.fileName);
+        const fh = await resolveRelFileHandle(item.fileName);
         const file = await fh.getFile();
         item.fileMtime = file.lastModified || 0;
         return file.text();
@@ -522,12 +590,12 @@
 
   async function writeDocText(item, text) {
     if (state.mode === "dir" && state.dirHandle) {
-      const fh = await state.dirHandle.getFileHandle(item.fileName, { create: true });
+      const fh = await resolveRelFileHandle(item.fileName, { create: true });
       const w = await fh.createWritable();
       await w.write(text);
       await w.close();
       try {
-        const f = await (await state.dirHandle.getFileHandle(item.fileName)).getFile();
+        const f = await (await resolveRelFileHandle(item.fileName)).getFile();
         item.fileMtime = f.lastModified || Date.now();
       } catch (_) {
         item.fileMtime = Date.now();
@@ -542,22 +610,36 @@
     async function removeDocFile(item) {
       if (state.mode === "dir" && state.dirHandle) {
         try {
-          await state.dirHandle.removeEntry(item.fileName);
+          await removeRelFile(item.fileName);
         } catch (_) {}
       } else {
         await idbDel("docs", item.id);
       }
     }
 
-    function uniqueFileName(title, excludeId) {
+    function uniqueFileName(title, excludeId, opts) {
       const used = new Set(
         (state.index.items || []).filter((x) => x.id !== excludeId).map((x) => x.fileName)
       );
+      const rawPrefix = String(opts?.dirPrefix || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+      const dirPrefix = rawPrefix ? `${rawPrefix}/` : "";
       const base = slugify(title, "doc");
-      let name = `${base}.md`;
+      let name = `${dirPrefix}${base}.md`;
       let n = 2;
-      while (used.has(name)) name = `${base}-${n++}.md`;
+      while (used.has(name)) name = `${dirPrefix}${base}-${n++}.md`;
       return name;
+    }
+
+    /** 从旧相对路径取出目录前缀（含尾 /）；根文件返回 "" */
+    function dirPrefixOfFileName(fileName) {
+      const parts = MP.splitSafeRelParts
+        ? MP.splitSafeRelParts(fileName)
+        : String(fileName || "")
+            .replace(/\\/g, "/")
+            .split("/")
+            .filter((p) => p && p !== ".");
+      if (!parts || parts.length < 2) return "";
+      return parts.slice(0, -1).join("/") + "/";
     }
 
     // ---- index helpers ----
@@ -900,7 +982,7 @@
       if (els.importDirBtn) {
         els.importDirBtn.disabled = !dirOnly;
         els.importDirBtn.title = dirOnly
-          ? "选择文件夹导入：文档自动打上「文件夹名」标签；.md/.txt 直读；PDF/Office/HTML/图片等经本机桥转 Markdown"
+          ? "选择文件夹导入（含子文件夹）：文档自动打上「根文件夹名」标签；.md/.txt 直读；PDF/Office/HTML/图片等经本机桥转 Markdown；跳过 .trash/.history/assets/.git 等"
           : "仅「文件夹」模式可用";
       }
       const hasMode = Boolean(state.mode);
@@ -928,7 +1010,9 @@
       const rescan = inMenus('[data-insert="rescan"]');
       if (rescan) {
         rescan.disabled = !dirOnly;
-        rescan.title = dirOnly ? "" : "仅「文件夹」模式可用";
+        rescan.title = dirOnly
+          ? "递归扫描库文件夹（含子目录）里尚未入库的 .md/.markdown；跳过 .trash/.history/assets/.git 等"
+          : "仅「文件夹」模式可用";
       }
       const moreImport = els.moreDropdown?.querySelector('[data-more="import"]');
       if (moreImport) moreImport.disabled = !hasMode;
@@ -2637,7 +2721,7 @@
         let text = "";
         let mtime = 0;
         try {
-          const fh = await state.dirHandle.getFileHandle(name);
+          const fh = await resolveRelFileHandle(name);
           const f = await fh.getFile();
           mtime = f.lastModified || 0;
           text = await f.text();
@@ -2678,7 +2762,8 @@
         }
         used.add(target.id);
         target.fileName = name;
-        const derived = name.replace(/\.[^.]+$/, "");
+        const baseName = String(name).split("/").pop() || name;
+        const derived = baseName.replace(/\.[^.]+$/, "");
         target.title = fm0.title || derived;
         target.titleSaved = target.title;
         target.fmHead = fm0.head || target.fmHead || "";
@@ -2702,10 +2787,8 @@
       setSaveStatus("扫描文件夹…");
       try {
         const known = new Set((state.index.items || []).map((x) => x.fileName));
-        const folderFiles = new Set();
-        for await (const [name, handle] of state.dirHandle.entries()) {
-          if (handle.kind === "file" && /\.(md|markdown)$/i.test(name) && name !== INDEX_FILE) folderFiles.add(name);
-        }
+        const listed = await listLibraryMdRelPaths(state.dirHandle);
+        const folderFiles = new Set(listed);
         // 先做改名识别，避免外部改名后出现重复文档
         const rec = await reconcileRenames(folderFiles);
         let added = 0;
@@ -2713,11 +2796,12 @@
           if (known.has(name)) continue;
           let text = "";
           try {
-            const fh = await state.dirHandle.getFileHandle(name);
+            const fh = await resolveRelFileHandle(name);
             text = await (await fh.getFile()).text();
           } catch (_) {}
           const fm = parseFrontMatter(text);
-          const title = fm.title || name.replace(/\.[^.]+$/, "");
+          const baseName = String(name).split("/").pop() || name;
+          const title = fm.title || baseName.replace(/\.[^.]+$/, "");
           state.index.items.push({
             id: uid(),
             title,
@@ -2861,14 +2945,15 @@
       if (state.mode === "dir" && state.dirHandle) {
         try {
           const trash = await state.dirHandle.getDirectoryHandle(".trash", { create: true });
-          const src = await state.dirHandle.getFileHandle(item.fileName);
+          const src = await resolveRelFileHandle(item.fileName);
           const f = await src.getFile();
-          const name = `${Date.now().toString(36)}-${item.fileName}`;
+          const safeBase = histDirKey(item.fileName) || String(item.fileName || "doc").replace(/[\\/]+/g, "__");
+          const name = `${Date.now().toString(36)}-${safeBase}`;
           const dst = await trash.getFileHandle(name, { create: true });
           const w = await dst.createWritable();
           await w.write(f);
           await w.close();
-          await state.dirHandle.removeEntry(item.fileName);
+          await removeRelFile(item.fileName);
           return true;
         } catch (_) {
           return false;
@@ -3071,7 +3156,8 @@
         }
         if (state.mode === "dir" && state.dirHandle) {
           const root = await state.dirHandle.getDirectoryHandle(".history", { create: true });
-          const dir = await root.getDirectoryHandle(item.fileName, { create: true });
+          const key = histDirKey(item.fileName) || "doc";
+          const dir = await root.getDirectoryHandle(key, { create: true });
           const fh = await dir.getFileHandle(`${Date.now()}.md`, { create: true });
           const w = await fh.createWritable();
           await w.write(cur);
@@ -3106,7 +3192,7 @@
       if (state.mode === "dir" && state.dirHandle) {
         try {
           const root = await state.dirHandle.getDirectoryHandle(".history");
-          const dir = await root.getDirectoryHandle(item.fileName);
+          const dir = await root.getDirectoryHandle(histDirKey(item.fileName) || "doc");
           for await (const [n, h] of dir.entries()) {
             if (h.kind === "file") entries.push({ key: n, ts: Number(String(n).replace(/\.md$/, "")) || 0 });
           }
@@ -3174,7 +3260,7 @@
         let text = "";
         if (state.mode === "dir" && state.dirHandle) {
           const root = await state.dirHandle.getDirectoryHandle(".history");
-          const dir = await root.getDirectoryHandle(item.fileName);
+          const dir = await root.getDirectoryHandle(histDirKey(item.fileName) || "doc");
           text = await (await (await dir.getFileHandle(key)).getFile()).text();
         } else {
           const rec = await idbGet("history", key);
@@ -3873,7 +3959,7 @@
       const item = findItem(state.currentId);
       if (!item || !item.fileName) return;
       try {
-        const fh = await state.dirHandle.getFileHandle(item.fileName);
+        const fh = await resolveRelFileHandle(item.fileName);
         const f = await fh.getFile();
         const mt = f.lastModified || 0;
         if (!item.fileMtime || mt <= item.fileMtime + 1500) return;
@@ -3895,10 +3981,7 @@
       } catch (_) {
         // 文件不在了 → 可能被外部改名：尝试识别并同步
         try {
-          const folderFiles = new Set();
-          for await (const [n, h] of state.dirHandle.entries()) {
-            if (h.kind === "file" && /\.(md|markdown)$/i.test(n) && n !== INDEX_FILE) folderFiles.add(n);
-          }
+          const folderFiles = new Set(await listLibraryMdRelPaths(state.dirHandle));
           if (folderFiles.has(item.fileName)) return;
           const rec = await reconcileRenames(folderFiles);
           if (rec.renamed) {
@@ -3960,7 +4043,7 @@
       // 标题变化 → 文件名跟随（用 titleSaved 记录上次写盘时的标题）
       if (item.titleSaved !== title) {
         const oldName = item.fileName;
-        item.fileName = uniqueFileName(title, item.id);
+        item.fileName = uniqueFileName(title, item.id, { dirPrefix: dirPrefixOfFileName(oldName) });
         if (oldName && oldName !== item.fileName) {
           try { await removeDocFile({ ...item, fileName: oldName }); } catch (_) {}
         }
@@ -3976,7 +4059,7 @@
       const selfWriteRecent = item.selfWriteAt && Date.now() - item.selfWriteAt < 3000;
       if (!selfWriteRecent && state.mode === "dir" && state.dirHandle && item.fileMtime) {
         try {
-          const cur = await (await state.dirHandle.getFileHandle(item.fileName)).getFile();
+          const cur = await (await resolveRelFileHandle(item.fileName)).getFile();
           if (cur.lastModified && Math.abs(cur.lastModified - item.fileMtime) > 1500) {
             showConflict(item);
             return;
@@ -4234,7 +4317,7 @@
       } catch (err) {
         if (err?.name === "AbortError") throw err;
       }
-      const fh = await state.dirHandle.getFileHandle(item.fileName);
+      const fh = await resolveRelFileHandle(item.fileName);
       if (typeof window.showOpenFilePicker === "function") {
         await window.showOpenFilePicker({ startIn: fh, multiple: false });
         return { mode: "file-picker" };
@@ -4634,7 +4717,7 @@
       }
       const oldName = item.fileName;
       item.title = title;
-      item.fileName = uniqueFileName(title, item.id);
+      item.fileName = uniqueFileName(title, item.id, { dirPrefix: dirPrefixOfFileName(oldName) });
       item.titleSaved = title;
       item.updatedAt = Date.now();
       let refs = 0;
@@ -5566,7 +5649,11 @@
         return { ok: 0, fail: 0, lastImported: "" };
       }
       const all = [...(files || [])];
-      const list = all.filter(isImportableDoc);
+      const skipImportRel = (f) => {
+        const rel = String(f?.webkitRelativePath || f?.__relPath || f?.name || "").replace(/\\/g, "/");
+        return MP.shouldSkipImportRelPath ? MP.shouldSkipImportRelPath(rel) : false;
+      };
+      const list = all.filter((f) => isImportableDoc(f) && !skipImportRel(f));
       if (!list.length) {
         if (!quiet) toast(`没有可导入的文档（支持 ${IMPORT_HINT}）`);
         return { ok: 0, fail: 0, lastImported: "" };
@@ -5575,7 +5662,7 @@
       const assetMap = new Map();
       for (const f of all) {
         const rel = String(f.webkitRelativePath || f.__relPath || f.name || "").replace(/\\/g, "/");
-        if (!rel) continue;
+        if (!rel || skipImportRel(f)) continue;
         if (!assetMap.has(rel)) assetMap.set(rel, f);
         const base = rel.split("/").pop();
         if (base && !assetMap.has(base)) assetMap.set(base, f);
@@ -7910,7 +7997,7 @@
           const nt = `${pre}${it.title}${suf}`;
           const oldName = it.fileName;
           it.title = nt;
-          it.fileName = uniqueFileName(nt, it.id);
+          it.fileName = uniqueFileName(nt, it.id, { dirPrefix: dirPrefixOfFileName(oldName) });
           it.titleSaved = nt;
           try {
             const t = await readDocText({ ...it, fileName: oldName }).catch(() => "");
@@ -8580,6 +8667,10 @@
               () => resolve()
             );
           } else if (entry.isDirectory) {
+            if (isSkippedScanDir(entry.name)) {
+              resolve();
+              return;
+            }
             const reader = entry.createReader();
             const readAll = () =>
               reader.readEntries(async (batch) => {
