@@ -1,7 +1,7 @@
 /* 独立 MD 阅读 PWA · 缓存本目录壳；vendor 网络优先再缓存 */
 "use strict";
 
-const CACHE = "mdread-shell-v26";
+const CACHE = "mdread-shell-v27";
 const PRECACHE = [
   "./",
   "./index.html",

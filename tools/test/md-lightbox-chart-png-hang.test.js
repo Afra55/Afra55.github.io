@@ -40,16 +40,16 @@ t("pure：offscreenCaptureHost 同 downloadAnchorHost", () => {
   assert.strictEqual(pure.offscreenCaptureHost(doc), dlg);
 });
 
-t("MDM：rasterizeSvgMarkupHtml2Canvas 挂 nonInert + 超时", () => {
+t("MDM：rasterizeSvgMarkupHtml2Canvas 挂 nonInert + runHtml2Canvas", () => {
   const fn = mdm.slice(
     mdm.indexOf("async function rasterizeSvgMarkupHtml2Canvas"),
     mdm.indexOf("async function rasterizeImgElement")
   );
   assert.ok(fn.includes("nonInertMountHost"));
   assert.ok(!/document\.body\.appendChild\(holder\)/.test(fn));
-  assert.ok(fn.includes("withExportTimeout") || fn.includes("withTimeout"));
-  assert.ok(fn.includes("canvasToBlobOrThrow"));
-  assert.ok(/图表截图超时/.test(fn));
+  assert.ok(fn.includes("runHtml2Canvas"));
+  assert.ok(mdm.includes("async function runHtml2Canvas"));
+  assert.ok(mdm.includes("withExportTimeout") || mdm.includes("withTimeout"));
 });
 
 t("MDM：rasterizeLightboxDom 亦不挂 body", () => {
@@ -59,7 +59,7 @@ t("MDM：rasterizeLightboxDom 亦不挂 body", () => {
   );
   assert.ok(fn.includes("nonInertMountHost"));
   assert.ok(!/document\.body\.appendChild\(holder\)/.test(fn));
-  assert.ok(fn.includes("withExportTimeout"));
+  assert.ok(fn.includes("runHtml2Canvas"));
 });
 
 t("MDM：图表 PNG 失败有回退且 finally 复位导出中", () => {

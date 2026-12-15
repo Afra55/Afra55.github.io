@@ -603,6 +603,32 @@
     });
   }
 
+  /**
+   * lightbox dialog 常带 data-html2canvas-ignore（避免整页导出拍到弹层）。
+   * 截图节点若挂在 dialog 内，克隆文档时整棵会被跳过 → 图片格式导出空白/失败；
+   * 截图前临时摘掉祖先上的 ignore，结束后还原。
+   * @param {Element|null} fromEl
+   * @returns {() => void} restore
+   */
+  function suspendHtml2CanvasIgnore(fromEl) {
+    const stripped = [];
+    let n = fromEl;
+    while (n && n.nodeType === 1) {
+      if (n.hasAttribute("data-html2canvas-ignore")) {
+        stripped.push(n);
+        n.removeAttribute("data-html2canvas-ignore");
+      }
+      n = n.parentElement;
+    }
+    return () => {
+      for (const el of stripped) {
+        try {
+          el.setAttribute("data-html2canvas-ignore", "true");
+        } catch (_) {}
+      }
+    };
+  }
+
   /** 去掉 SVG 的 XML 声明，便于作为 HTML 片段 innerHTML（html2canvas 离屏挂载） */
   function stripXmlDeclaration(markup) {
     return String(markup || "").replace(/^\s*<\?xml[^?]*\?>\s*/i, "");
@@ -685,6 +711,7 @@
     downloadAnchorHost,
     offscreenCaptureHost,
     withTimeout,
+    suspendHtml2CanvasIgnore,
     stripXmlDeclaration,
     guessImageDownloadName,
     measureSvgExportSize,

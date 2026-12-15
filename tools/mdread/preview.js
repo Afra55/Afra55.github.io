@@ -376,6 +376,25 @@
       .catch(() => false);
   }
 
+  function suspendCaptureIgnore(fromEl) {
+    const stripped = [];
+    let n = fromEl;
+    while (n && n.nodeType === 1) {
+      if (n.hasAttribute("data-html2canvas-ignore")) {
+        stripped.push(n);
+        n.removeAttribute("data-html2canvas-ignore");
+      }
+      n = n.parentElement;
+    }
+    return () => {
+      stripped.forEach((el) => {
+        try {
+          el.setAttribute("data-html2canvas-ignore", "true");
+        } catch (_) {}
+      });
+    };
+  }
+
   async function rasterizeDomAsImage(el, mime, scale = 2) {
     const ok = await ensureHtml2Canvas();
     if (!ok) throw new Error("截图库加载失败");
@@ -387,7 +406,9 @@
       "position:fixed;left:-100000px;top:0;pointer-events:none;padding:16px;background:#ffffff;color:#111111;";
     holder.appendChild(clone);
     // lightbox 打开时 body inert：html2canvas 挂 body 会永久挂起
-    nonInertMountHost().appendChild(holder);
+    const host = nonInertMountHost();
+    host.appendChild(holder);
+    const restoreIgnore = suspendCaptureIgnore(holder);
     try {
       const canvas = await withExportTimeout(
         window.html2canvas(holder, {
@@ -395,13 +416,21 @@
           scale,
           logging: false,
           useCORS: true,
+          ignoreElements: (node) => {
+            if (!node || node === holder) return false;
+            if (holder.contains(node)) return false;
+            if (typeof node.contains === "function" && node.contains(holder)) return false;
+            return true;
+          },
         }),
         20000,
         "截图超时，请重试"
       );
+      if (!canvas || canvas.width < 2 || canvas.height < 2) throw new Error("截图像素为空");
       const quality = mime === "image/png" ? undefined : 0.92;
       return await canvasToBlobOrThrow(canvas, mime, quality);
     } finally {
+      restoreIgnore();
       holder.remove();
     }
   }
@@ -652,6 +681,23 @@
       const ext = fmt === "jpeg" ? "jpg" : fmt;
       const base =
         mode === "code" ? "code" : mode === "table" ? "table" : mode === "img" ? "image" : "mermaid-chart";
+      const outName = `${base}.${ext}`;
+      // 异步截图会丢掉手势：先选保存路径（支持时）
+      let saveHandle = null;
+      if (typeof window.showSaveFilePicker === "function") {
+        try {
+          saveHandle = await window.showSaveFilePicker({
+            suggestedName: outName,
+            types: [{ description: "Image", accept: { [mime]: ["." + ext] } }],
+          });
+        } catch (err) {
+          if (err && err.name === "AbortError") {
+            if (dlWrap) dlWrap.open = false;
+            return;
+          }
+          saveHandle = null;
+        }
+      }
       exporting = true;
       const sum = dlg.querySelector("#mdread-lb-dl-sum");
       if (sum) sum.textContent = "导出中…";
@@ -659,10 +705,21 @@
         toast?.("正在导出图片…");
         let blob = null;
         if (mode === "svg" && payload.svg) {
-          // 离屏灌 SVG 再截（去掉 XML 声明，避免 HTML 解析丢 SVG）
-          const wrap = document.createElement("div");
-          wrap.innerHTML = String(payload.svg || "").replace(/^\s*<\?xml[^?]*\?>\s*/i, "");
-          blob = await rasterizeDomAsImage(wrap, mime);
+          // 优先拍已渲染宿主；失败再离屏灌 markup
+          const prevTf = host.style.transform;
+          host.style.transform = "none";
+          try {
+            if (host.querySelector("svg")) blob = await rasterizeDomAsImage(host, mime);
+          } catch (_) {
+            blob = null;
+          } finally {
+            host.style.transform = prevTf;
+          }
+          if (!blob) {
+            const wrap = document.createElement("div");
+            wrap.innerHTML = String(payload.svg || "").replace(/^\s*<\?xml[^?]*\?>\s*/i, "");
+            blob = await rasterizeDomAsImage(wrap, mime);
+          }
         } else if (mode === "img" && payload.src) {
           const img = host.querySelector("img") || Object.assign(new Image(), { src: payload.src });
           await new Promise((resolve, reject) => {
@@ -678,7 +735,7 @@
             canvas.height = img.naturalHeight || img.height || 1;
             const ctx = canvas.getContext("2d");
             ctx.drawImage(img, 0, 0);
-            blob = await new Promise((resolve) => canvas.toBlob(resolve, mime, fmt === "jpeg" ? 0.92 : undefined));
+            blob = await canvasToBlobOrThrow(canvas, mime, fmt === "jpeg" ? 0.92 : undefined);
           } catch (_) {
             blob = null;
           }
@@ -687,8 +744,17 @@
           blob = await rasterizeDomAsImage(host, mime);
         }
         if (!blob) throw new Error("浏览器无法编码该格式");
-        downloadBlob(blob, `${base}.${ext}`);
-        toast?.(`已下载 ${base}.${ext}`);
+        if (saveHandle) {
+          const writable = await saveHandle.createWritable();
+          try {
+            await writable.write(blob);
+          } finally {
+            await writable.close();
+          }
+        } else {
+          downloadBlob(blob, outName);
+        }
+        toast?.(`已下载 ${outName}`);
         if (dlWrap) dlWrap.open = false;
       } catch (err) {
         toast?.(`下载失败：${err?.message || err}`);
