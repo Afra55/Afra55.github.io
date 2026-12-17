@@ -34,7 +34,7 @@ t("MDM：captureLightboxVisual 克隆所见 + dialog 背景 + FO", () => {
   assert.ok(mdm.includes("function captureLightboxVisual"));
   assert.ok(mdm.includes("function inlineComputedStylesForCapture"));
   assert.ok(mdm.includes("function resolveCaptureBg"));
-  assert.ok(mdm.includes("foreignObjectRendering: true"));
+  assert.ok(mdm.includes("foreignObjectRendering"));
   assert.ok(mdm.includes("captureBackgroundColor") || mdm.includes("resolveCaptureBg"));
   const cap = mdm.slice(
     mdm.indexOf("async function captureLightboxVisual"),
@@ -44,6 +44,8 @@ t("MDM：captureLightboxVisual 克隆所见 + dialog 背景 + FO", () => {
   assert.ok(cap.includes("resolveCaptureBg"));
   assert.ok(cap.includes("dialog"));
   assert.ok(!/background:#ffffff;color:#111111/.test(cap));
+  // SVG 优先 FO；表格/代码 HTML 只走非 FO，避免「成功但只剩文字」
+  assert.ok(cap.includes("foOrder") && /svg\s*\?\s*\[\s*true\s*,\s*false\s*\]\s*:\s*\[\s*false\s*\]/.test(cap));
 });
 
 t("MDM：图表导出用 captureLightboxVisual，不改活节点 transform", () => {

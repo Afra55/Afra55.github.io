@@ -52,7 +52,8 @@ t("MDM：capture 用 dialog 背景、克隆 SVG 本体、无强制 16px 图边�
   assert.ok(cap.includes('el.closest?.("dialog")') || cap.includes('querySelector("dialog[open]")'));
   assert.ok(cap.includes('querySelector?.("svg")') || cap.includes('querySelector("svg")'));
   assert.ok(cap.includes('svg ? "0"') || cap.includes("padding:0") || /padding:\$\{svg \? "0"/.test(cap));
-  assert.ok(cap.includes("foreignObjectRendering: true"));
+  // SVG 仍可 FO；表格 HTML 走非 FO（见 foOrder）
+  assert.ok(cap.includes("foreignObjectRendering") && (cap.includes("[true, false]") || cap.includes("foreignObjectRendering: true")));
 });
 
 console.log(`md-export-mdread-dl.test.js: ${n} passed`);

@@ -420,6 +420,10 @@
     return `rgb(${r}, ${g}, ${b})`;
   }
 
+  /**
+   * 边框用 longhand（border 简写常为空）；背景只用已解析的 background-color。
+   * 表格/代码 HTML 依赖此内联，html2canvas 吃不到 var(--line)/color-mix。
+   */
   function inlineComputedStylesForCapture(srcRoot, dstRoot) {
     if (!srcRoot || !dstRoot) return;
     const props = [
@@ -428,10 +432,22 @@
       "font-family",
       "font-size",
       "font-weight",
+      "font-style",
       "line-height",
+      "letter-spacing",
+      "text-align",
+      "vertical-align",
+      "white-space",
+      "opacity",
       "fill",
       "stroke",
+      "stroke-width",
+      "border-collapse",
+      "border-spacing",
+      "border-radius",
+      "box-sizing",
     ];
+    const sides = ["top", "right", "bottom", "left"];
     const srcNodes = [srcRoot, ...srcRoot.querySelectorAll("*")];
     const dstNodes = [dstRoot, ...dstRoot.querySelectorAll("*")];
     const n = Math.min(srcNodes.length, dstNodes.length);
@@ -444,6 +460,18 @@
         for (const p of props) {
           const v = cs.getPropertyValue(p);
           if (v) d.style.setProperty(p, v);
+        }
+        for (const side of sides) {
+          const pad = cs.getPropertyValue(`padding-${side}`);
+          if (pad) d.style.setProperty(`padding-${side}`, pad);
+          const bw = cs.getPropertyValue(`border-${side}-width`);
+          const bs = cs.getPropertyValue(`border-${side}-style`);
+          const bc = cs.getPropertyValue(`border-${side}-color`);
+          if (bw && bs && bs !== "none" && parseFloat(bw) > 0) {
+            d.style.setProperty(`border-${side}-width`, bw);
+            d.style.setProperty(`border-${side}-style`, bs);
+            if (bc) d.style.setProperty(`border-${side}-color`, bc);
+          }
         }
       } catch (_) {}
     }
@@ -526,21 +554,28 @@
       },
     });
     try {
-      let canvas;
-      try {
-        canvas = await withExportTimeout(
-          window.html2canvas(holder, h2cOpts(true)),
-          20000,
-          "截图超时，请重试"
-        );
-      } catch (_) {
-        canvas = await withExportTimeout(
-          window.html2canvas(holder, h2cOpts(false)),
-          20000,
-          "截图超时，请重试"
-        );
+      // SVG：FO 优先；表格/代码 HTML：FO 常丢边框背景却不抛错，只走非 FO
+      const foOrder = isSvg ? [true, false] : [false];
+      let canvas = null;
+      let lastErr = null;
+      for (const fo of foOrder) {
+        try {
+          canvas = await withExportTimeout(
+            window.html2canvas(holder, h2cOpts(fo)),
+            20000,
+            "截图超时，请重试"
+          );
+          if (canvas && canvas.width >= 2 && canvas.height >= 2) break;
+          canvas = null;
+          lastErr = new Error("截图像素为空");
+        } catch (err) {
+          lastErr = err;
+          canvas = null;
+        }
       }
-      if (!canvas || canvas.width < 2 || canvas.height < 2) throw new Error("截图像素为空");
+      if (!canvas || canvas.width < 2 || canvas.height < 2) {
+        throw lastErr || new Error("截图像素为空");
+      }
       const quality = mime === "image/png" ? undefined : 0.92;
       return await canvasToBlobOrThrow(canvas, mime, quality);
     } finally {
