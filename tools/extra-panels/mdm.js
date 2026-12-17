@@ -9085,13 +9085,16 @@
       }
     }
 
-    /** 把预览计算样式打进克隆，避免 html2canvas 丢主题色 / 字号 / FO 文字色 */
+    /**
+     * 把预览计算样式打进克隆，避免 html2canvas 丢主题色 / 字号 / FO 文字色。
+     * 边框必须用 longhand：getComputedStyle 的 border 简写常为空；
+     * 背景只用 background-color（已解析 var()/color-mix），勿写 background 简写。
+     */
     function inlineComputedStylesForCapture(srcRoot, dstRoot) {
       if (!srcRoot || !dstRoot) return;
       const props = [
         "color",
         "background-color",
-        "background",
         "font-family",
         "font-size",
         "font-weight",
@@ -9099,16 +9102,18 @@
         "line-height",
         "letter-spacing",
         "text-align",
-        "padding",
-        "margin",
-        "border",
-        "border-radius",
+        "vertical-align",
+        "white-space",
         "opacity",
         "fill",
         "stroke",
         "stroke-width",
-        "white-space",
+        "border-collapse",
+        "border-spacing",
+        "border-radius",
+        "box-sizing",
       ];
+      const sides = ["top", "right", "bottom", "left"];
       const srcNodes = [srcRoot, ...srcRoot.querySelectorAll("*")];
       const dstNodes = [dstRoot, ...dstRoot.querySelectorAll("*")];
       const n = Math.min(srcNodes.length, dstNodes.length);
@@ -9121,6 +9126,18 @@
           for (const p of props) {
             const v = cs.getPropertyValue(p);
             if (v) d.style.setProperty(p, v);
+          }
+          for (const side of sides) {
+            const pad = cs.getPropertyValue(`padding-${side}`);
+            if (pad) d.style.setProperty(`padding-${side}`, pad);
+            const bw = cs.getPropertyValue(`border-${side}-width`);
+            const bs = cs.getPropertyValue(`border-${side}-style`);
+            const bc = cs.getPropertyValue(`border-${side}-color`);
+            if (bw && bs && bs !== "none" && parseFloat(bw) > 0) {
+              d.style.setProperty(`border-${side}-width`, bw);
+              d.style.setProperty(`border-${side}-style`, bs);
+              if (bc) d.style.setProperty(`border-${side}-color`, bc);
+            }
           }
         } catch (_) {}
       }
@@ -9222,18 +9239,20 @@
       nonInertMountHost().appendChild(holder);
       try {
         const label = opts.label || "截图超时，请重试";
-        try {
-          // foreignObjectRendering 更接近浏览器 FO 所见（Mermaid 标签）
-          return await runHtml2Canvas(holder, mime, scale, label, {
-            backgroundColor: bg,
-            foreignObjectRendering: true,
-          });
-        } catch (_) {
-          return await runHtml2Canvas(holder, mime, scale, label, {
-            backgroundColor: bg,
-            foreignObjectRendering: false,
-          });
+        // SVG/Mermaid：FO 更接近标签所见；表格/代码 HTML：FO 常丢边框背景却不抛错，必须先走非 FO
+        const foOrder = svg ? [true, false] : [false];
+        let lastErr = null;
+        for (const fo of foOrder) {
+          try {
+            return await runHtml2Canvas(holder, mime, scale, label, {
+              backgroundColor: bg,
+              foreignObjectRendering: fo,
+            });
+          } catch (err) {
+            lastErr = err;
+          }
         }
+        throw lastErr || new Error(label);
       } finally {
         holder.remove();
       }
