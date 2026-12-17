@@ -17,9 +17,10 @@ function t(name, fn) {
   n += 1;
 }
 
-t("mdread：图片导出不再走 showSaveFilePicker", () => {
+t("mdread：图片导出不再走另存为选路径 API", () => {
   const exp = mdread.slice(mdread.indexOf("async function exportFmt"), mdread.indexOf("async function materializeImgSrcBlob"));
-  assert.ok(!exp.includes("showSaveFilePicker"));
+  assert.ok(!/\bshowSaveFilePicker\b/.test(exp));
+  assert.ok(!/\bshowSaveFilePicker\b/.test(mdread));
   assert.ok(exp.includes("downloadBlob(blob, outName)"));
   assert.ok(exp.includes("nonInertMountHost") || mdread.includes("function nonInertMountHost"));
 });
@@ -37,11 +38,14 @@ t("mdread：栅格优先 SVG 本体并用 dialog 背景", () => {
   assert.ok(exp.includes("rasterizeDomAsImage(liveSvg, mime, 2, dlg)") || exp.includes("mime, 2, dlg"));
 });
 
-t("MDM：lightbox 图片导出也不强依赖 showSaveFilePicker", () => {
+t("MDM：灯箱下载无 FilePicker；整文件禁止另存为选路径 API", () => {
   const exp = mdm.slice(mdm.indexOf("async function exportLightbox"), mdm.indexOf("els.preview.addEventListener(\"click\""));
   assert.ok(!/await pickSaveHandleForImage/.test(exp));
-  assert.ok(!/showSaveFilePicker/.test(exp));
+  assert.ok(!/\bshowSaveFilePicker\b/.test(exp));
   assert.ok(exp.includes("downloadBlob(blob, name)"));
+  assert.ok(!/\bshowSaveFilePicker\b/.test(mdm), "MDM 不得再引入另存为选路径");
+  assert.ok(!mdm.includes("pickSaveHandleForImage"));
+  assert.ok(!mdm.includes("writeBlobToFileHandle"));
 });
 
 t("MDM：capture 用 dialog 背景、克隆 SVG 本体、无强制 16px 图边距", () => {

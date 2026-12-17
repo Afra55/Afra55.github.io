@@ -43,12 +43,15 @@ t("pure：stripXmlDeclaration / guessImageDownloadName", () => {
   assert.strictEqual(pure.guessImageDownloadName("assets/foo/bar.webp"), "bar.webp");
 });
 
-t("MDM：downloadBlob 挂 nonInertMountHost，非 body 硬编码", () => {
+t("MDM：downloadBlob 挂 nonInertMountHost，非 body 硬编码，无 FilePicker", () => {
   assert.ok(mdm.includes("function nonInertMountHost"));
   const fn = mdm.slice(mdm.indexOf("function downloadBlob"), mdm.indexOf("function themeVars"));
   assert.ok(fn.includes("nonInertMountHost"));
   assert.ok(!/document\.body\.appendChild\(a\)/.test(fn));
   assert.ok(fn.includes("host.appendChild(a)"));
+  assert.ok(fn.includes("a.download"));
+  assert.ok(!fn.includes("showSaveFilePicker"));
+  assert.ok(!fn.includes("pickSaveHandleForImage"));
 });
 
 t("MDM：lightbox 原图 + materialize blob/data/assets", () => {

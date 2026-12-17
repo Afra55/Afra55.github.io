@@ -74,6 +74,7 @@ t("MDM：图片格式栅格化后 downloadBlob，不拦在 FilePicker", () => {
   // SVG 同步分支仍在，勿改坏
   assert.ok(exp.includes('fmt === "svg"'));
   assert.ok(exp.includes("image/svg+xml"));
+  assert.ok(!/\bshowSaveFilePicker\b/.test(mdm));
 });
 
 t("MDM：lightbox 仍带 html2canvas-ignore（整页导出用）", () => {

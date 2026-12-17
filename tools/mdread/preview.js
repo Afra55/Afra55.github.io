@@ -221,6 +221,10 @@
     });
   }
 
+  /**
+   * 灯箱下载：blob + a[download] 直落下载目录。
+   * 禁止 File System Access「另存为选路径」（弹层内易失败/取消后像无法下载）。
+   */
   function downloadBlob(blob, name) {
     if (!blob) throw new Error("无可下载内容");
     if (typeof navigator !== "undefined" && typeof navigator.msSaveOrOpenBlob === "function") {
