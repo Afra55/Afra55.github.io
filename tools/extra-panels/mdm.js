@@ -6123,6 +6123,10 @@
       };
     }
 
+    /**
+     * 灯箱/导出一律浏览器默认下载（blob + a[download]），
+     * 禁止 File System Access「另存为选路径」（弹层内易失败或取消后像「无法下载」）。
+     */
     function downloadBlob(blob, name) {
       if (!blob) throw new Error("无可下载内容");
       if (typeof navigator !== "undefined" && typeof navigator.msSaveOrOpenBlob === "function") {
@@ -6140,37 +6144,6 @@
       a.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, view: window }));
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 2000);
-    }
-
-    /**
-     * 异步栅格化后用户手势可能已失效；优先 File System Access 落盘（点下载时先弹选路径）。
-     * @returns {Promise<FileSystemFileHandle|null>}
-     */
-    async function pickSaveHandleForImage(name, mime, ext) {
-      if (typeof window.showSaveFilePicker !== "function") return null;
-      try {
-        return await window.showSaveFilePicker({
-          suggestedName: name,
-          types: [
-            {
-              description: "Image",
-              accept: { [mime]: ["." + ext] },
-            },
-          ],
-        });
-      } catch (err) {
-        if (err && (err.name === "AbortError" || err.name === "NotAllowedError")) throw err;
-        return null;
-      }
-    }
-
-    async function writeBlobToFileHandle(handle, blob) {
-      const writable = await handle.createWritable();
-      try {
-        await writable.write(blob);
-      } finally {
-        await writable.close();
-      }
     }
 
     function themeVars() {
