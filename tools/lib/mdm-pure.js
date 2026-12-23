@@ -639,6 +639,109 @@
   }
 
   /**
+   * html2canvas 不认 color()/oklch/color-mix 计算值。画布 fillStyle 能把它们收成 #rrggbb / rgba()。
+   * @param {string} value
+   * @returns {string}
+   */
+  function normalizeCssColorForCapture(value) {
+    const s = String(value || "").trim();
+    if (!s) return "";
+    const srgb = s.match(
+      /^color\(\s*srgb\s+([^\s/]+)\s+([^\s/]+)\s+([^\s/]+)(?:\s*\/\s*([^\s)]+))?\s*\)$/i
+    );
+    if (srgb) {
+      const ch = (x) => {
+        const n = String(x || "").trim();
+        if (n.endsWith("%")) return Math.max(0, Math.min(255, Math.round(parseFloat(n) * 2.55)));
+        const f = parseFloat(n);
+        if (!Number.isFinite(f)) return 0;
+        return Math.max(0, Math.min(255, Math.round(f <= 1 ? f * 255 : f)));
+      };
+      const r = ch(srgb[1]);
+      const g = ch(srgb[2]);
+      const b = ch(srgb[3]);
+      let a = 1;
+      if (srgb[4] != null) {
+        const t = String(srgb[4]).trim();
+        a = t.endsWith("%") ? parseFloat(t) / 100 : parseFloat(t);
+        if (!Number.isFinite(a)) a = 1;
+      }
+      if (!(a > 0)) return "rgba(0, 0, 0, 0)";
+      if (a >= 0.999) return `rgb(${r}, ${g}, ${b})`;
+      return `rgba(${r}, ${g}, ${b}, ${Math.round(a * 1000) / 1000})`;
+    }
+    if (!/color\(|oklch|oklab|\blab\(|\blch\(|hwb\(|color-mix\(/i.test(s)) return s;
+    try {
+      if (typeof document === "undefined") return s;
+      const c = document.createElement("canvas");
+      c.width = 1;
+      c.height = 1;
+      const ctx = c.getContext("2d");
+      if (!ctx) return s;
+      ctx.clearRect(0, 0, 1, 1);
+      ctx.fillStyle = "#010203";
+      ctx.fillStyle = s;
+      ctx.fillRect(0, 0, 1, 1);
+      const d = ctx.getImageData(0, 0, 1, 1).data;
+      const a = Math.round((d[3] / 255) * 1000) / 1000;
+      if (a >= 0.999) return `rgb(${d[0]}, ${d[1]}, ${d[2]})`;
+      return `rgba(${d[0]}, ${d[1]}, ${d[2]}, ${a})`;
+    } catch (_) {
+      return s;
+    }
+  }
+
+  /**
+   * html2canvas 离屏 + foreignObject 时常「成功」但整图透明/单色空图。
+   * 抽样：几乎全透明，或可见像素只有一种颜色 → 视为空图，调用方应换路径重试。
+   * @param {HTMLCanvasElement|{ width:number, height:number, getContext?:Function }} canvas
+   * @returns {boolean}
+   */
+  function canvasLooksEmpty(canvas) {
+    if (!canvas) return true;
+    const w = Number(canvas.width) || 0;
+    const h = Number(canvas.height) || 0;
+    if (w < 2 || h < 2) return true;
+    let ctx = null;
+    try {
+      ctx = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
+    } catch (_) {
+      return false;
+    }
+    if (!ctx || typeof ctx.getImageData !== "function") return false;
+    let data;
+    try {
+      data = ctx.getImageData(0, 0, w, h).data;
+    } catch (_) {
+      return false;
+    }
+    if (!data || !data.length) return true;
+    const total = w * h;
+    // 全图扫描：细线表格/箭头不能被大步长漏掉
+    const stride = total > 4_000_000 ? 2 : 1;
+    let sampled = 0;
+    let transparent = 0;
+    let first = -1;
+    let varied = false;
+    for (let p = 0; p < total; p += stride) {
+      const i = p * 4;
+      const a = data[i + 3];
+      sampled += 1;
+      if (a < 12) {
+        transparent += 1;
+        continue;
+      }
+      const key = ((data[i] & 255) << 24) | ((data[i + 1] & 255) << 16) | ((data[i + 2] & 255) << 8) | (a & 255);
+      if (first < 0) first = key;
+      else if (key !== first) varied = true;
+    }
+    if (!sampled) return true;
+    if (transparent / sampled > 0.98) return true;
+    if (!varied) return true;
+    return false;
+  }
+
+  /**
    * lightbox dialog 常带 data-html2canvas-ignore（避免整页导出拍到弹层）。
    * 截图节点若挂在 dialog 内，克隆文档时整棵会被跳过 → 图片格式导出空白/失败；
    * 截图前临时摘掉祖先上的 ignore，结束后还原。
@@ -747,6 +850,8 @@
     offscreenCaptureHost,
     withTimeout,
     captureBackgroundColor,
+    canvasLooksEmpty,
+    normalizeCssColorForCapture,
     suspendHtml2CanvasIgnore,
     stripXmlDeclaration,
     guessImageDownloadName,

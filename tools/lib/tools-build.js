@@ -1,6 +1,6 @@
 (() => {
   "use strict";
-  const BUILD = "2026.12.17-144651";
+  const BUILD = "2026.12.23-092841";
   window.TOOLS_BUILD = BUILD;
   window.TOOLS_VERSION = BUILD;
 

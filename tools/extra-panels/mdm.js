@@ -9051,6 +9051,10 @@
         if (!canvas || canvas.width < 2 || canvas.height < 2) {
           throw new Error("截图像素为空");
         }
+        // 离屏 FO 常交出全透明画布却不抛错；当失败以便换非 FO / 回退路径
+        if (typeof MP.canvasLooksEmpty === "function" && MP.canvasLooksEmpty(canvas)) {
+          throw new Error("截图像素为空");
+        }
         const quality = mime === "image/png" ? undefined : 0.92;
         return await canvasToBlobOrThrow(canvas, mime, quality);
       } finally {
@@ -9096,8 +9100,11 @@
         if (!s || !d || s.tagName !== d.tagName) continue;
         try {
           const cs = getComputedStyle(s);
+          const norm = (v) =>
+            typeof MP.normalizeCssColorForCapture === "function" ? MP.normalizeCssColorForCapture(v) : v;
           for (const p of props) {
-            const v = cs.getPropertyValue(p);
+            let v = cs.getPropertyValue(p);
+            if (p === "color" || p === "background-color" || p === "fill" || p === "stroke") v = norm(v);
             if (v) d.style.setProperty(p, v);
           }
           for (const side of sides) {
@@ -9105,7 +9112,7 @@
             if (pad) d.style.setProperty(`padding-${side}`, pad);
             const bw = cs.getPropertyValue(`border-${side}-width`);
             const bs = cs.getPropertyValue(`border-${side}-style`);
-            const bc = cs.getPropertyValue(`border-${side}-color`);
+            const bc = norm(cs.getPropertyValue(`border-${side}-color`));
             if (bw && bs && bs !== "none" && parseFloat(bw) > 0) {
               d.style.setProperty(`border-${side}-width`, bw);
               d.style.setProperty(`border-${side}-style`, bs);
@@ -9117,12 +9124,19 @@
     }
 
     function resolveCaptureBg(fromEl, mime) {
-      const fallback =
+      let fallback =
         document.documentElement.dataset.themeScheme === "light" ? "#ffffff" : "#0d1117";
+      try {
+        const bg0 = getComputedStyle(document.documentElement).getPropertyValue("--bg-0").trim();
+        if (/^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(bg0)) fallback = bg0;
+      } catch (_) {}
       let raw = "";
       try {
         raw = getComputedStyle(fromEl || document.body).backgroundColor || "";
       } catch (_) {}
+      if (typeof MP.normalizeCssColorForCapture === "function") {
+        raw = MP.normalizeCssColorForCapture(raw) || raw;
+      }
       if (typeof MP.captureBackgroundColor === "function") {
         return MP.captureBackgroundColor(raw, mime, fallback);
       }

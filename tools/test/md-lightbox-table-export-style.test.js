@@ -34,6 +34,7 @@ t("MDM：inlineComputedStyles 用 border longhand + background-color", () => {
   );
   assert.ok(fn.includes("border-${side}-width") || fn.includes("border-") && fn.includes("-width"));
   assert.ok(fn.includes("background-color"));
+  assert.ok(mdm.includes("normalizeCssColorForCapture"));
   assert.ok(!/\n\s*"border",\s*\n/.test(fn), "勿依赖 border 简写（计算值常为空）");
   assert.ok(!/\n\s*"background",\s*\n/.test(fn), "勿写 background 简写覆盖已解析色");
   assert.ok(fn.includes("border-collapse"));
