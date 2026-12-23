@@ -271,7 +271,8 @@
   width: 96vw;
   height: 94vh;
   max-height: 94vh;
-  background: var(--panel-strong, var(--bg-0));
+  /* 必须不透明主题底：panel-strong 带 alpha，图表 SVG 又是透明底，会透出正文 */
+  background: var(--bg-0);
   color: var(--ink);
   border-radius: 12px;
   box-shadow: 0 22px 64px rgba(0, 0, 0, 0.45);
@@ -305,7 +306,8 @@
   height: 100%;
   border: 1px solid var(--line);
   border-radius: 10px;
-  background: color-mix(in srgb, var(--ink) 4%, transparent);
+  /* 图表/图/表舞台铺实色主题底；代码模式另有覆盖 */
+  background: var(--bg-0);
   touch-action: none;
   cursor: grab;
 }

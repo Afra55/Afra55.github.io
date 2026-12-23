@@ -406,12 +406,22 @@
   }
 
   function resolveCaptureBg(fromEl, mime) {
-    const fallback =
+    let fallback =
       document.documentElement.dataset.themeScheme === "light" ? "#ffffff" : "#0d1117";
+    try {
+      const bg0 = getComputedStyle(document.documentElement).getPropertyValue("--bg-0").trim();
+      if (/^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(bg0)) fallback = bg0;
+    } catch (_) {}
     let raw = "";
     try {
       raw = getComputedStyle(fromEl || document.body).backgroundColor || "";
     } catch (_) {}
+    if (typeof window.DevToolsMdmPure?.normalizeCssColorForCapture === "function") {
+      raw = window.DevToolsMdmPure.normalizeCssColorForCapture(raw) || raw;
+    }
+    if (typeof window.DevToolsMdmPure?.captureBackgroundColor === "function") {
+      return window.DevToolsMdmPure.captureBackgroundColor(raw, mime, fallback);
+    }
     if (!raw || raw === "transparent" || raw === "rgba(0, 0, 0, 0)") return fallback;
     const m = raw.match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/i);
     if (!m) return raw;
@@ -461,8 +471,13 @@
       if (!s || !d || s.tagName !== d.tagName) continue;
       try {
         const cs = getComputedStyle(s);
+        const norm = (v) =>
+          typeof window.DevToolsMdmPure?.normalizeCssColorForCapture === "function"
+            ? window.DevToolsMdmPure.normalizeCssColorForCapture(v)
+            : v;
         for (const p of props) {
-          const v = cs.getPropertyValue(p);
+          let v = cs.getPropertyValue(p);
+          if (p === "color" || p === "background-color" || p === "fill" || p === "stroke") v = norm(v);
           if (v) d.style.setProperty(p, v);
         }
         for (const side of sides) {
@@ -470,7 +485,7 @@
           if (pad) d.style.setProperty(`padding-${side}`, pad);
           const bw = cs.getPropertyValue(`border-${side}-width`);
           const bs = cs.getPropertyValue(`border-${side}-style`);
-          const bc = cs.getPropertyValue(`border-${side}-color`);
+          const bc = norm(cs.getPropertyValue(`border-${side}-color`));
           if (bw && bs && bs !== "none" && parseFloat(bw) > 0) {
             d.style.setProperty(`border-${side}-width`, bw);
             d.style.setProperty(`border-${side}-style`, bs);
@@ -569,7 +584,12 @@
             20000,
             "截图超时，请重试"
           );
-          if (canvas && canvas.width >= 2 && canvas.height >= 2) break;
+          if (canvas && canvas.width >= 2 && canvas.height >= 2) {
+            const empty =
+              typeof window.DevToolsMdmPure?.canvasLooksEmpty === "function" &&
+              window.DevToolsMdmPure.canvasLooksEmpty(canvas);
+            if (!empty) break;
+          }
           canvas = null;
           lastErr = new Error("截图像素为空");
         } catch (err) {
