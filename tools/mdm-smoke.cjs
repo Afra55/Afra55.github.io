@@ -392,9 +392,20 @@ async function browserChecks() {
       const downloads = [];
       const aProto = HTMLAnchorElement.prototype;
       const origClick = aProto.click;
-      aProto.click = function patchedClick() {
-        downloads.push(String(this.download || ""));
+      const recordDownload = (anchor) => {
+        const name = anchor && anchor.download;
+        if (name) downloads.push(String(name));
       };
+      aProto.click = function patchedClick() {
+        recordDownload(this);
+      };
+      // 灯箱下载走 dispatchEvent(MouseEvent)，不会进 HTMLAnchorElement.click
+      const onAnchorClick = (ev) => {
+        const t = ev.target;
+        const a = t && t.closest ? t.closest("a[download]") : t && t.download != null ? t : null;
+        recordDownload(a);
+      };
+      document.addEventListener("click", onAnchorClick, true);
       try {
         for (const fmt of ["svg", "png", "jpeg", "webp"]) {
           const b = dlg.querySelector(`.mdm-lightbox-dl-menu button[data-fmt="${fmt}"]`);
@@ -413,6 +424,7 @@ async function browserChecks() {
         }
       } finally {
         aProto.click = origClick;
+        document.removeEventListener("click", onAnchorClick, true);
       }
 
       try {
