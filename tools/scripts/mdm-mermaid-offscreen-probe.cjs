@@ -476,7 +476,7 @@ async function mdmPanelProbe(page, port) {
       previewErrSvg: document.querySelectorAll('#mdm-preview svg[aria-roledescription="error"]').length,
     };
   });
-  assert(/Mermaid 语法未就绪/.test(badPanel.tip), `err tip missing: ${badPanel.tip}`);
+  assert(/图表没画出来/.test(badPanel.tip), `err tip missing: ${badPanel.tip}`);
   assert(badPanel.bodyErr === 0, `error svg on body: ${badPanel.bodyErr}`);
   assert(badPanel.bodyHits.length === 0, `bad syntax body flash: ${JSON.stringify(badPanel.bodyHits)}`);
   assert(badPanel.previewErrSvg === 0, "preview should not host error svg");

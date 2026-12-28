@@ -128,6 +128,7 @@
 - **改黑盒 GIF 任何代码前先读 `tools/docs/vbb-blackbox-implementation.md`**（代码地图 / 五条铁律 / 禁改清单 / 逐帧验收）：「一帧」只用 `sampleSpanSec`（`timeline.fps` 是全片平均），暂停态永不自动播，段末走 `keepBoundaryHold`，导出时长按真实 CTS 跨度
 - **VBB 编辑≡预览≡生成**：三者统一靠同 file 采样表 + 半开 keep + materialize/`exportedEdit`；产品契约全文 `tools/docs/vbb-edit-preview-export-parity.md`。差帧先查时钟域（`ctsSec` vs Chrome），勿在 chrome/ffmpeg-sec 间拨开关；时钟经验 `tools/docs/vbb-preview-export-clock.md`（快切=`frameRaw`+`canFfmpegFirst`，校准中点比 `VideoFrame.timestamp`）。撞档/IDB 只喂 fps seed，不改 keep 对齐
 - **ADB 镜像**：scrcpy-server v3.1，桥 ≥0.9.12；`scrcpy-ctrl.js` 须进 ZIP；勿默认 `i-frame-interval=1`
+- **MD 图表 / 图片**：阅读页与文档管理共用 `tools/lib/md-figure.js`（配色、放大、下载、表格导出）；预览什么格式就下什么格式（图表只下 SVG、图片下原文件），放大层必须不透明
 - **备忘录滚动**：桌面滚动根是 `main.shell`（非 `window`）
 - **视频拖进度**：串行等 `seeked`（`pumpScrubSeek`），勿密集 `fastSeek`
 - **导航**：仅显示分类时滚轮交给 `.nav-bar-scroll`；站点外链只在 `sitenav`

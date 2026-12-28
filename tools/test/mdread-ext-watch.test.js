@@ -28,7 +28,7 @@ t("阅读页：FileSystemFileHandle + 轮询/前台检查", () => {
 t("阅读页：听 MDM live 键", () => {
   assert.ok(app.includes("devtools-mdread-live"));
   assert.ok(app.includes("tryApplyLiveFromStore"));
-  assert.ok(app.includes('source.kind = id ? "mdm"'));
+  assert.ok(app.includes('source.kind = "mdm"') && app.includes("if (handoff.id)"));
 });
 
 t("MDM：handoff 带 id/mtime，并 pushMdReadLive", () => {

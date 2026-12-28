@@ -8,11 +8,15 @@ const path = require("path");
 const ROOT = path.resolve(__dirname, "..");
 
 /** 黑盒 GIF 编辑≡预览≡生成 回归（tools/docs/vbb-blackbox-implementation.md）：新加 vbb-*.test.js 自动纳入 */
-const VBB_TESTS = fs
-  .readdirSync(path.join(ROOT, "test"))
-  .filter((f) => /^(vbb-.+|mp4-timeline)\.test\.js$/.test(f))
-  .sort()
-  .map((f) => ({ name: f.replace(/\.test\.js$/, ""), cmd: "node", args: [`test/${f}`] }));
+const testsMatching = (re) =>
+  fs
+    .readdirSync(path.join(ROOT, "test"))
+    .filter((f) => re.test(f))
+    .sort()
+    .map((f) => ({ name: f.replace(/\.test\.js$/, ""), cmd: "node", args: [`test/${f}`] }));
+const VBB_TESTS = testsMatching(/^(vbb-.+|mp4-timeline)\.test\.js$/);
+/** 阅读页与文档管理：新加 md*.test.js 自动纳入 */
+const MD_TESTS = testsMatching(/^(md|mdm|mdread)([.-].+)?\.test\.js$/);
 
 const STEPS = [
   { name: "syntax app.js", cmd: "node", args: ["--check", "app.js"] },
@@ -36,10 +40,8 @@ const STEPS = [
   { name: "vbb auto crop", cmd: "node", args: ["vbb-auto-crop.test.js"] },
   ...VBB_TESTS,
   { name: "mdm smoke", cmd: "node", args: ["mdm-smoke.cjs"] },
-  { name: "mdm tests", cmd: "node", args: ["test/mdm.test.js"] },
-  { name: "mdm find-doc tests", cmd: "node", args: ["test/mdm-find-doc.test.js"] },
-  { name: "mdm mermaid zoom", cmd: "node", args: ["test/mdm-mermaid-zoom.test.js"] },
-  { name: "mdm mermaid error", cmd: "node", args: ["test/mdm-mermaid-error.test.js"] },
+  { name: "mdread smoke", cmd: "node", args: ["mdread-smoke.cjs"] },
+  ...MD_TESTS,
   { name: "mdm mermaid offscreen probe", cmd: "node", args: ["scripts/mdm-mermaid-offscreen-probe.cjs"] },
   { name: "enspeak content", cmd: "node", args: ["test/enspeak-content.test.js"] },
   { name: "enspeak fill", cmd: "node", args: ["test/enspeak-fill.test.js"] },

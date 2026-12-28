@@ -1,7 +1,7 @@
 /* 独立 MD 阅读 PWA · 缓存本目录壳；vendor 网络优先再缓存 */
 "use strict";
 
-const CACHE = "mdread-shell-v31";
+const CACHE = "mdread-shell-v32";
 const PRECACHE = [
   "./",
   "./index.html",
@@ -9,6 +9,7 @@ const PRECACHE = [
   "./app.css",
   "./preview.js",
   "../lib/mdm-pure.js",
+  "../lib/md-figure.js",
   "./manifest.webmanifest",
 ];
 
@@ -43,36 +44,36 @@ self.addEventListener("fetch", (event) => {
     return;
   }
   if (url.origin !== self.location.origin) return;
-  if (!url.pathname.includes("/mdread")) return;
+  const isShell = url.pathname.includes("/mdread/");
+  const isLib = /\/tools\/(vendor|lib)\//.test(url.pathname);
+  if (!isShell && !isLib) return;
 
   const isDoc =
     req.mode === "navigate" || (req.headers.get("accept") || "").includes("text/html");
+  const network = () =>
+    fetch(req).then((res) => {
+      if (res && res.ok) {
+        const copy = res.clone();
+        caches.open(CACHE).then((c) => c.put(req, copy)).catch(() => {});
+      }
+      return res;
+    });
 
-  if (isDoc) {
+  // 页面与第三方库：网络优先，断网用缓存（装到桌面后离线也能读）
+  if (isDoc || isLib) {
     event.respondWith(
-      fetch(req)
-        .then((res) => {
-          const copy = res.clone();
-          caches.open(CACHE).then((c) => c.put(req, copy)).catch(() => {});
-          return res;
-        })
-        .catch(() => caches.match(req).then((c) => c || caches.match("./index.html")))
+      network().catch(async () => {
+        const hit = (await caches.match(req)) || (await caches.match(req, { ignoreSearch: true }));
+        return hit || (isDoc ? caches.match("./index.html") : Response.error());
+      })
     );
     return;
   }
 
   event.respondWith(
     caches.match(req).then((cached) => {
-      const network = fetch(req)
-        .then((res) => {
-          if (res && res.ok) {
-            const copy = res.clone();
-            caches.open(CACHE).then((c) => c.put(req, copy)).catch(() => {});
-          }
-          return res;
-        })
-        .catch(() => cached);
-      return cached || network;
+      const fresh = network().catch(() => cached || caches.match(req, { ignoreSearch: true }));
+      return cached || fresh;
     })
   );
 });

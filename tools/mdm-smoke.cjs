@@ -8,10 +8,10 @@
  */
 
 const fs = require("fs");
-const http = require("http");
 const path = require("path");
 const os = require("os");
 const { execSync } = require("child_process");
+const { startServer, getPuppeteer, chromePath } = require("./scripts/lib/browser-smoke.cjs");
 
 const ROOT = path.resolve(__dirname, "..");
 const TOOLS = path.join(ROOT, "tools");
@@ -23,6 +23,7 @@ function assert(cond, msg) {
 function staticChecks() {
   execSync("node --check tools/extra-panels/mdm.js", { cwd: ROOT, stdio: "inherit" });
   execSync("node --check tools/lib/mdm-pure.js", { cwd: ROOT, stdio: "inherit" });
+  execSync("node --check tools/lib/md-figure.js", { cwd: ROOT, stdio: "inherit" });
   execSync("node --check tools/lib/doc-quality-router.js", { cwd: ROOT, stdio: "inherit" });
   execSync("node tools/test/doc-quality-router.test.js", { cwd: ROOT, stdio: "inherit" });
   const html = fs.readFileSync(path.join(TOOLS, "panels/mdm.html"), "utf8");
@@ -50,8 +51,9 @@ function staticChecks() {
   assert(js.includes("mdm-mermaid-zoom") && js.includes("openMermaidLightbox"), "mermaid zoom badge");
   assert(js.includes("function ensureMermaidStage"), "mermaid offscreen stage");
   assert(/mermaid\.render\(\s*id\s*,\s*src\s*,\s*stage\s*\)/.test(js), "mermaid.render must pass stage container");
+  assert(lazy.includes('"mdfigure"') && lazy.includes("./lib/md-figure.js"), "md-figure wired");
   assert(!js.includes("ensureMermaidBodyGuard") && !js.includes("cloakMermaidTempNode"), "no flash-hide body guard");
-  assert(js.includes("exportLightbox") && js.includes("rasterizeSvgMarkupHtml2Canvas"), "lightbox multi-format download");
+  assert(js.includes("exportLightbox") && js.includes("rasterizeSvgMarkupHtml2Canvas"), "lightbox download + doc export raster");
   assert(js.includes("e.detail > 1"), "dblclick should not reopen img tools");
   assert(js.includes("ensureDirPathGuided") && js.includes("pickAndRememberAbsDir"), "path remember guide");
   assert(js.includes("pickLocalDir"), "bridge pickLocalDir wired");
@@ -71,90 +73,6 @@ function staticChecks() {
   const adb = fs.readFileSync(path.join(TOOLS, "adb-bridge/server.js"), "utf8");
   assert(/const BRIDGE_VERSION = "0\.9\.\d+"/.test(adb), "adb bridge version");
   assert(adb.includes('"/local/pick-dir"') && adb.includes("local-pick-dir"), "unified pick-dir route");
-}
-
-const MIME = {
-  ".html": "text/html; charset=utf-8",
-  ".js": "text/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".json": "application/json",
-  ".webmanifest": "application/manifest+json",
-  ".svg": "image/svg+xml",
-  ".woff2": "font/woff2",
-  ".woff": "font/woff",
-  ".ttf": "font/ttf",
-};
-
-function startServer() {
-  const server = http.createServer((req, res) => {
-    const urlPath = decodeURIComponent((req.url || "/").split("?")[0]);
-    const rel = urlPath === "/" ? "/tools/index.html" : urlPath;
-    const file = path.join(ROOT, rel.replace(/^\//, ""));
-    if (!file.startsWith(ROOT) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
-      res.writeHead(404);
-      res.end("not found");
-      return;
-    }
-    const ext = path.extname(file);
-    res.writeHead(200, { "Content-Type": MIME[ext] || "application/octet-stream" });
-    res.end(fs.readFileSync(file));
-  });
-  return new Promise((resolve) => {
-    server.listen(0, "127.0.0.1", () => resolve(server));
-  });
-}
-
-async function getPuppeteer() {
-  try {
-    return require("puppeteer-core");
-  } catch (_) {
-    const dir = os.tmpdir();
-    installPuppeteerCore(dir);
-    return require(path.join(dir, "node_modules", "puppeteer-core"));
-  }
-}
-
-/** 运行时装 puppeteer-core：走网络，容易偶发失败 → 重试 3 次 + 优先用 npm 缓存 */
-function installPuppeteerCore(dir) {
-  let lastErr;
-  for (let i = 1; i <= 3; i++) {
-    try {
-      execSync("npm install --no-save --prefer-offline puppeteer-core@25", {
-        stdio: "pipe",
-        cwd: dir,
-        env: { ...process.env, npm_config_fetch_retries: "5", npm_config_fetch_retry_maxtimeout: "60000" },
-      });
-      return;
-    } catch (e) {
-      lastErr = e;
-      console.log(`mdm-smoke: puppeteer-core 安装第 ${i} 次失败，重试…`);
-    }
-  }
-  throw lastErr;
-}
-
-function chromePath() {
-  const cands = [
-    process.env.DEVTOOLS_CHROME_PATH,
-    process.env.CHROME_PATH,
-    "/usr/bin/google-chrome-stable",
-    "/usr/bin/google-chrome",
-    "/usr/local/bin/google-chrome",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-    "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
-    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-    "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
-  ].filter(Boolean);
-  return cands.find((p) => {
-    try {
-      return fs.existsSync(p);
-    } catch (_) {
-      return false;
-    }
-  });
 }
 
 const TITLE = "冒烟文档 A";
@@ -332,17 +250,6 @@ async function browserChecks() {
     });
     const mermaidZoom = await page.evaluate(async () => {
       const P = window.DevToolsMdmPure;
-      if (!P?.measureSvgExportSize) return { ok: false, reason: "no measureSvgExportSize" };
-      const sized = P.measureSvgExportSize({
-        viewBoxW: 1200,
-        viewBoxH: 800,
-        attrW: "100%",
-        attrH: "100%",
-        rectW: 320,
-        rectH: 200,
-      });
-      if (sized.w !== 1200 || sized.h !== 800) return { ok: false, reason: "size prefers screen", sized };
-
       const wrap = document.querySelector("#mdm-preview .mdm-mermaid");
       const svg = wrap?.querySelector("svg");
       const btn = wrap?.querySelector(".mdm-mermaid-zoom");
@@ -358,10 +265,9 @@ async function browserChecks() {
         if (host && !host.hidden && host.querySelector("svg")) break;
         await new Promise((r) => setTimeout(r, 16));
       }
-      const hasDl = Boolean(dlg?.querySelector("#mdm-lightbox-dl"));
-      const svgBtn = dlg?.querySelector("#mdm-lightbox-dl-svg");
-      const svgOk = Boolean(svgBtn && !svgBtn.hidden);
-      if (!hasDl || !svgOk) return { ok: false, reason: "download/svg missing", hasDl, svgOk };
+      // 预览是 SVG 就只下 SVG：按钮写明格式、点了直接下，不展开格式菜单
+      const dlSum = dlg.querySelector("#mdm-lightbox-dl-sum");
+      if (dlSum?.textContent !== "下载 SVG") return { ok: false, reason: "download label", text: dlSum?.textContent };
 
       const liveSvg = host?.querySelector("svg");
       if (!host || host.hidden || !liveSvg) {
@@ -389,50 +295,40 @@ async function browserChecks() {
         return { ok: false, reason: "live svg shrunk to screen", attrW, vbW };
       }
 
+      // 放大窗口层层不透明，图表自己也带底
+      const opaque = (el, pseudo) => {
+        const c = getComputedStyle(el, pseudo).backgroundColor;
+        return /^rgb\(/.test(c) || /^color\(srgb [^/]+\)$/.test(c);
+      };
+      const stage = dlg.querySelector("#mdm-lightbox-stage");
+      const layers = { dialog: opaque(dlg), backdrop: opaque(dlg, "::backdrop"), stage: opaque(stage), svg: opaque(liveSvg) };
+      if (!Object.values(layers).every(Boolean)) return { ok: false, reason: "transparent layer", layers };
+      if (!liveSvg.querySelector("[data-md-plate]")) return { ok: false, reason: "svg has no opaque plate" };
+
       const downloads = [];
-      const aProto = HTMLAnchorElement.prototype;
-      const origClick = aProto.click;
-      const recordDownload = (anchor) => {
-        const name = anchor && anchor.download;
-        if (name) downloads.push(String(name));
-      };
-      aProto.click = function patchedClick() {
-        recordDownload(this);
-      };
-      // 灯箱下载走 dispatchEvent(MouseEvent)，不会进 HTMLAnchorElement.click
+      // 灯箱下载走 dispatchEvent(MouseEvent)：在捕获阶段记录 a[download] 并读回内容
       const onAnchorClick = (ev) => {
-        const t = ev.target;
-        const a = t && t.closest ? t.closest("a[download]") : t && t.download != null ? t : null;
-        recordDownload(a);
+        const a = ev.target?.closest?.("a[download]");
+        if (a) downloads.push(fetch(a.href).then((r) => r.text()).then((text) => ({ name: a.download, text })));
       };
       document.addEventListener("click", onAnchorClick, true);
-      try {
-        for (const fmt of ["svg", "png", "jpeg", "webp"]) {
-          const b = dlg.querySelector(`.mdm-lightbox-dl-menu button[data-fmt="${fmt}"]`);
-          if (!b || b.hidden) return { ok: false, reason: `missing ${fmt} btn` };
-          b.click();
-          const expectExt = fmt === "jpeg" ? "jpg" : fmt;
-          const start = Date.now();
-          const budget = fmt === "svg" ? 3000 : 20000;
-          while (!downloads.some((d) => d.endsWith(`.${expectExt}`)) && Date.now() - start < budget) {
-            await new Promise((r) => setTimeout(r, 50));
-          }
-          if (!downloads.some((d) => d.endsWith(`.${expectExt}`))) {
-            const tip = document.querySelector(".devtools-toast, .toast, [data-toast]")?.textContent || "";
-            return { ok: false, reason: `download ${fmt} missing`, downloads, tip };
-          }
-        }
-      } finally {
-        aProto.click = origClick;
-        document.removeEventListener("click", onAnchorClick, true);
-      }
+      dlSum.click();
+      const start = Date.now();
+      while (!downloads.length && Date.now() - start < 3000) await new Promise((r) => setTimeout(r, 50));
+      document.removeEventListener("click", onAnchorClick, true);
+      if (dlg.querySelector("#mdm-lightbox-dl").open) return { ok: false, reason: "format menu opened for chart" };
+      const file = await downloads[0];
+      if (!file?.name.endsWith(".svg")) return { ok: false, reason: "download svg missing", name: file?.name };
+      if (!/<svg[\s>]/.test(file.text) || !file.text.includes("data-md-plate")) return { ok: false, reason: "svg content" };
+      const tip = dlg.querySelector("#mdm-lightbox-toast");
+      if (tip.hidden || !/已下载/.test(tip.textContent)) return { ok: false, reason: "toast not shown inside dialog" };
 
       try {
         dlg.close();
       } catch (_) {
         dlg.removeAttribute("open");
       }
-      return { ok: true, downloads, vbW, attrW, hasText: Boolean(textEl) };
+      return { ok: true, name: file.name, vbW, attrW, hasText: Boolean(textEl) };
     });
     assert(mermaidZoom.ok, `mermaid zoom: ${JSON.stringify(mermaidZoom)}`);
     console.log("STEP mermaid-ok");
@@ -711,12 +607,131 @@ async function browserChecks() {
     );
     console.log("STEP focus-toggle-ok");
 
+    // 15) 切主题：预览里的图表跟着重画
+    await page.click("#mdm-mode-edit");
+    await page.evaluate(() => {
+      document.querySelector("#mdm-editor .cm-content").focus();
+      document.execCommand("insertText", false, "\n\n```mermaid\nflowchart TD\n  X --> Y\n```\n");
+    });
+    await page.click("#mdm-mode-preview");
+    await page.waitForSelector("#mdm-preview .mdm-mermaid[data-scheme] svg", { timeout: 60000 });
+    for (const [preset, scheme] of [["paper", "light"], ["default", "dark"]]) {
+      await page.evaluate((id) => window.DevToolsTheme.setPreset(id), preset);
+      await page.waitForFunction(
+        (s) => [...document.querySelectorAll("#mdm-preview .mdm-mermaid")].every((d) => d.dataset.scheme === s),
+        { timeout: 20000 },
+        scheme
+      );
+    }
+    console.log("STEP chart-theme-ok");
+
+    await folderModeChecks(page);
+
     assert(!errors.length, `pageerror: ${errors.join("; ")}`);
-    console.log("mdm-smoke ok (idb/new/save/list/search/preview/mermaid/table/lightbox)");
+    console.log("mdm-smoke ok (idb/new/save/list/search/preview/mermaid/table/lightbox/theme/folder)");
   } finally {
     if (browser) await browser.close().catch(() => {});
     await new Promise((r) => server.close(r));
   }
+}
+
+/**
+ * 文件夹模式（用浏览器私有文件系统冒充所选文件夹）：
+ * 打开即收录子目录 → 切文档不冲掉真实文件 → 相对图片 → 删除恢复回原目录 → 打不开的文档不被上一篇盖掉
+ */
+async function folderModeChecks(page) {
+  await page.evaluate(async () => {
+    const root = await navigator.storage.getDirectory();
+    const lib = await root.getDirectoryHandle("smoke-lib", { create: true });
+    const put = async (rel, data) => {
+      const parts = rel.split("/");
+      let dir = lib;
+      for (const p of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(p, { create: true });
+      const w = await (await dir.getFileHandle(parts[parts.length - 1], { create: true })).createWritable();
+      await w.write(data);
+      await w.close();
+    };
+    const png = await new Promise((r) => {
+      const c = document.createElement("canvas");
+      c.width = 40;
+      c.height = 20;
+      c.getContext("2d").fillRect(0, 0, 40, 20);
+      c.toBlob(r, "image/png");
+    });
+    await put("甲.md", "# 甲\n\n内容 AAA\n");
+    await put("乙.md", "# 乙\n\n内容 BBB\n");
+    await put("子 目录/丙.md", "# 丙\n\n![图](img/图%20一.png)\n\n[回甲](../甲.md)\n");
+    await put("子 目录/img/图 一.png", png);
+    window.showDirectoryPicker = async () => lib;
+    window.__smokeRead = async (rel) => {
+      const parts = rel.split("/");
+      let dir = lib;
+      for (const p of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(p);
+      return (await (await dir.getFileHandle(parts[parts.length - 1])).getFile()).text();
+    };
+  });
+  const read = (rel) => page.evaluate((p) => window.__smokeRead(p).catch(() => null), rel);
+  const titles = () => page.$$eval("#mdm-list .mdm-item-title", (els) => els.map((e) => e.textContent));
+  const open = async (title) => {
+    await page.evaluate((t) => {
+      [...document.querySelectorAll("#mdm-list [data-id]")].find((e) => e.querySelector(".mdm-item-title").textContent === t).click();
+    }, title);
+    await page.waitForFunction(
+      (t) => document.getElementById("mdm-title").value === t && !document.getElementById("mdm-save").textContent.includes("*"),
+      { timeout: 10000 },
+      title
+    );
+  };
+  await page.click("#mdm-pick-dir");
+  await page.waitForFunction(
+    () => /smoke-lib/.test(document.getElementById("mdm-dir-label")?.textContent || "") && document.querySelectorAll("#mdm-list [data-id]").length >= 3,
+    { timeout: 30000 }
+  );
+  await page.evaluate(() => document.querySelector('#mdm-modal:not([hidden]) [data-rp="later"]')?.click());
+  assert((await titles()).sort().join() === ["丙", "乙", "甲"].sort().join(), `folder docs: ${await titles()}`);
+  for (const t of ["乙", "甲", "丙"]) await open(t);
+  await new Promise((r) => setTimeout(r, 2300)); // 留足一次自动保存
+  assert(/内容 AAA/.test(await read("甲.md")) && /内容 BBB/.test(await read("乙.md")), "opening docs must not overwrite files");
+  assert((await read("未命名.md")) === null, "blank draft must not be written");
+  await page.click("#mdm-mode-preview");
+  await page.waitForFunction(() => document.querySelector("#mdm-preview img")?.naturalWidth === 40, { timeout: 10000 });
+  await page.click("#mdm-preview a[data-mdm-open]");
+  await page.waitForFunction(() => document.getElementById("mdm-title").value === "甲", { timeout: 10000 });
+  await open("丙");
+  // 本机确认框直接同意
+  page.once("dialog", (d) => d.accept());
+  await page.click("#mdm-tools-toggle");
+  await page.click('[data-insert="delete"]');
+  await page.waitForFunction(() => document.querySelectorAll("#mdm-list [data-id]").length === 2, { timeout: 10000 });
+  await page.click("#mdm-tools-toggle");
+  await page.click('[data-insert="trash"]');
+  await page.waitForSelector("#mdm-modal:not([hidden]) [data-trash-restore]", { timeout: 10000 });
+  await page.click("#mdm-modal [data-trash-restore]");
+  await page.waitForFunction(() => document.querySelectorAll("#mdm-list [data-id]").length === 3, { timeout: 10000 });
+  assert(/^# 丙/m.test((await read("子 目录/丙.md")) || ""), "restore should go back to its folder");
+  await page.click('#mdm-modal [data-mdl="close"]');
+
+  await open("甲");
+  await page.evaluate(() => {
+    const original = FileSystemDirectoryHandle.prototype.getFileHandle;
+    window.__smokeLocked = true;
+    FileSystemDirectoryHandle.prototype.getFileHandle = async function (name, ...rest) {
+      if (window.__smokeLocked && name === "乙.md") throw new DOMException("busy", "NotReadableError");
+      return original.call(this, name, ...rest);
+    };
+    [...document.querySelectorAll("#mdm-list [data-id]")].find((e) => /乙/.test(e.querySelector(".mdm-item-title").textContent)).click();
+  });
+  await page.waitForFunction(() => /读取失败/.test(document.getElementById("mdm-error").textContent), { timeout: 10000 });
+  await page.evaluate(() => {
+    window.__smokeLocked = false;
+  });
+  await page.click("#mdm-mode-edit");
+  await page.click("#mdm-editor .cm-content");
+  await page.keyboard.type("接着写");
+  await page.waitForFunction(() => /已自动保存/.test(document.getElementById("mdm-save-status").textContent), { timeout: 10000 });
+  assert(/接着写/.test(await read("甲.md")), "typing after a failed open should stay in the previous doc");
+  assert(!/接着写|内容 AAA/.test(await read("乙.md")), "a doc that failed to open must not be overwritten");
+  console.log("STEP folder-mode-ok");
 }
 
 async function main() {

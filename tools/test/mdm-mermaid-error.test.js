@@ -15,7 +15,10 @@ function t(name, fn) {
 }
 
 t("initialize 含 suppressErrorRendering", () => {
-  assert.ok(/suppressErrorRendering\s*:\s*true/.test(src));
+  const { mermaidConfig } = require(path.join(__dirname, "..", "lib", "md-figure.js"));
+  assert.strictEqual(mermaidConfig("light").suppressErrorRendering, true);
+  assert.strictEqual(mermaidConfig("dark").suppressErrorRendering, true);
+  assert.ok(src.includes("mermaid.initialize(F.mermaidConfig(scheme))"));
 });
 
 t("失败时 scrub 残留 SVG / 临时节点", () => {

@@ -5,6 +5,7 @@
   if (!K) return;
   const { $, $$, setError, toast, bindPanel, escapeHtml } = K;
   const MP = window.DevToolsMdmPure || {};
+  const F = window.DevToolsMdFigure || {};
   const QR = window.DevToolsDocQualityRouter || {};
 
   const IDB_NAME = "devtools-mdm";
@@ -16,6 +17,7 @@
   const DEFAULT_BASE = "http://127.0.0.1:17888";
   const DEFAULT_TOKEN = "devtools-bridge";
   const INDEX_FILE = "mdindex.json";
+  const KATEX_BASE = "./vendor/katex/";
   /** 侧栏固定标签：UI 顺序为「全部」→「默认」→ 其它用户标签 */
   const DEFAULT_TAG_ID = "default";
   const DEFAULT_TAG_NAME = "默认";
@@ -120,6 +122,7 @@
 
   const state = {
     mode: "", // dir | idb
+    connected: false, // 已拿到权限并读出索引；仅记得文件夹、还没授权时为 false
     dirHandle: null,
     index: null,
     currentId: "",
@@ -178,6 +181,7 @@
     historyEntries: [],
     historyItem: null,
     lastSnap: new Map(),
+    crlf: new Set(), // 换行是 CRLF 的文档 id：编辑器内部只用 LF，写回时要还原
     lastSnapText: new Map(),
     splitRatio: 0.5,
   };
@@ -247,9 +251,14 @@
     return null;
   }
 
+  /** 从没写过盘的空白稿不进索引，否则下次打开会多出一篇「文件不存在」 */
+  function indexForSave() {
+    return { ...state.index, items: (state.index?.items || []).filter((it) => !it.unsaved) };
+  }
+
   function cacheIndex() {
     try {
-      const json = JSON.stringify(state.index || emptyIndex());
+      const json = JSON.stringify(state.index ? indexForSave() : emptyIndex());
       // 大索引不写 localStorage（约 5MB 上限），避免写失败/变慢；只靠 mdindex.json
       if (json.length > 900 * 1024) {
         try { localStorage.removeItem("devtools-mdm-index-cache"); } catch (_) {}
@@ -337,6 +346,7 @@
     if (!els.pickDir) return;
 
     const setErr = (m) => setError(els.error, m);
+    const panelActive = () => Boolean(document.getElementById("mdm")?.classList.contains("is-workspace-active"));
 
     function baseUrl() {
       return String(localStorage.getItem(BASE_KEY) || DEFAULT_BASE).replace(/\/$/, "");
@@ -425,9 +435,10 @@
               }).value}</code></pre>`;
             } catch (_) {}
           }
-          return `<pre class="hljs"><code>${escapeHtml(str)}</code></pre>`;
+          return `<pre class="hljs"><code${safe ? ` class="language-${safe}"` : ""}>${escapeHtml(str)}</code></pre>`;
         },
       });
+      F.allowSvgDataImages(md);
       try {
         md.block.ruler.at("heading", headingLoose, {
           alt: ["paragraph", "reference", "blockquote", "list"],
@@ -461,31 +472,28 @@
 
     function renderMarkdown(text) {
       const inst = getMd();
-      const rawHtml = inst ? inst.render(String(text || "")) : `<pre>${escapeHtml(text || "")}</pre>`;
-      const safe = window.DOMPurify
-        ? window.DOMPurify.sanitize(rawHtml, {
-            USE_PROFILES: { html: true },
-            ADD_TAGS: ["video", "audio", "source", "track", "figure", "figcaption", "mark", "details", "summary"],
-            ADD_ATTR: [
-              "controls", "playsinline", "poster", "preload", "loop", "muted", "download",
-              "target", "rel", "start", "type",
-              // 图片尺寸/对齐用（DOMPurify 会净化 style 内容）
-              "style", "width", "height", "align",
-            ],
-          })
-        : rawHtml;
-      return safe;
+      return F.sanitizeHtml(inst ? inst.render(String(text || "")) : `<pre>${escapeHtml(text || "")}</pre>`);
     }
 
     // ---- storage layer ----
     async function loadIndexFromStorage() {
       if (state.mode === "dir" && state.dirHandle) {
+        let text = "";
         try {
-          const fh = await state.dirHandle.getFileHandle(INDEX_FILE);
-          const file = await fh.getFile();
-          const text = await file.text();
-          if (text.trim()) return ensureDefaultTagInIndex(JSON.parse(text));
+          text = await (await (await state.dirHandle.getFileHandle(INDEX_FILE)).getFile()).text();
+        } catch (err) {
+          // 「没有索引」才算新库；读不到（权限 / 占用）若也当空库，下一次保存会把原索引冲掉
+          if (err?.name !== "NotFoundError") throw err;
+        }
+        if (!text.trim()) return emptyIndex();
+        try {
+          return ensureDefaultTagInIndex(JSON.parse(text));
         } catch (_) {
+          const backup = `mdindex.broken-${Date.now()}.json`;
+          const w = await (await state.dirHandle.getFileHandle(backup, { create: true })).createWritable();
+          await w.write(text);
+          await w.close();
+          toast(`索引文件损坏，已备份为 ${backup} 并重新扫描`);
           return emptyIndex();
         }
       }
@@ -501,10 +509,10 @@
       if (state.mode === "dir" && state.dirHandle) {
         const fh = await state.dirHandle.getFileHandle(INDEX_FILE, { create: true });
         const w = await fh.createWritable();
-        await w.write(JSON.stringify(state.index, null, 2));
+        await w.write(JSON.stringify(indexForSave(), null, 2));
         await w.close();
       } else if (state.mode === "idb") {
-        await idbSet("kv", "index", state.index);
+        await idbSet("kv", "index", indexForSave());
       }
     }
 
@@ -576,12 +584,19 @@
       return out;
     }
 
-    async function readDocText(item) {
+    /**
+     * @param {{ load?: boolean }} [opts] load：正文要放进编辑器。
+     *   当前这篇只有这时才更新「已知修改时间」；顺手读一下就更新，外部改动会检测不到，再保存就把它盖掉。
+     */
+    async function readDocText(item, { load = false } = {}) {
       if (state.mode === "dir" && state.dirHandle) {
         const fh = await resolveRelFileHandle(item.fileName);
         const file = await fh.getFile();
-        item.fileMtime = file.lastModified || 0;
-        return file.text();
+        if (load || item.id !== state.currentId) item.fileMtime = file.lastModified || 0;
+        const text = MP.decodeTextSmart(new Uint8Array(await file.arrayBuffer()));
+        if (/^[^\n]*\r\n/.test(text)) state.crlf.add(item.id);
+        else state.crlf.delete(item.id);
+        return text;
       }
       const rec = await idbGet("docs", item.id);
       item.fileMtime = rec?.updatedAt || 0;
@@ -592,7 +607,8 @@
     if (state.mode === "dir" && state.dirHandle) {
       const fh = await resolveRelFileHandle(item.fileName, { create: true });
       const w = await fh.createWritable();
-      await w.write(text);
+      const crlf = state.crlf.has(item.id) || String(text).includes("\r\n");
+      await w.write(crlf ? String(text).replace(/\r?\n/g, "\r\n") : text);
       await w.close();
       try {
         const f = await (await resolveRelFileHandle(item.fileName)).getFile();
@@ -604,30 +620,69 @@
       await idbSet("docs", item.id, { text, updatedAt: Date.now() });
       item.fileMtime = Date.now();
     }
+    delete item.unsaved;
     item.selfWriteAt = Date.now(); // 记录「自己刚写过」，避免冲突检测把自己写的当外部改动
   }
 
-    async function removeDocFile(item) {
-      if (state.mode === "dir" && state.dirHandle) {
-        try {
-          await removeRelFile(item.fileName);
-        } catch (_) {}
-      } else {
-        await idbDel("docs", item.id);
-      }
-    }
-
+    /** 库内不重名的文件名；忽略大小写比较（Windows / macOS 上 A.md 与 a.md 是同一个文件） */
     function uniqueFileName(title, excludeId, opts) {
       const used = new Set(
-        (state.index.items || []).filter((x) => x.id !== excludeId).map((x) => x.fileName)
+        (state.index.items || []).filter((x) => x.id !== excludeId).map((x) => String(x.fileName || "").toLowerCase())
       );
+      for (const name of opts?.taken || []) used.add(name.toLowerCase());
       const rawPrefix = String(opts?.dirPrefix || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
       const dirPrefix = rawPrefix ? `${rawPrefix}/` : "";
       const base = slugify(title, "doc");
       let name = `${dirPrefix}${base}.md`;
       let n = 2;
-      while (used.has(name)) name = `${dirPrefix}${base}-${n++}.md`;
+      while (used.has(name.toLowerCase())) name = `${dirPrefix}${base}-${n++}.md`;
       return name;
+    }
+
+    async function docFileExists(path) {
+      try {
+        await resolveRelFileHandle(path);
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    /** 同上，且避开磁盘上还没入库的同名文件（外部刚新建的），免得一保存就把它盖掉 */
+    async function freeFileName(title, item, dirPrefix = "") {
+      const own = String(item?.fileName || "").toLowerCase();
+      const taken = [];
+      for (;;) {
+        const name = uniqueFileName(title, item?.id, { dirPrefix, taken });
+        if (state.mode !== "dir" || (!item?.unsaved && name.toLowerCase() === own) || !(await docFileExists(name))) return name;
+        taken.push(name);
+      }
+    }
+
+    /**
+     * 改名落盘：先写新文件，成功后才删旧文件；中途失败时旧文件还在。
+     * 本地存储模式按 id 存，没有「旧文件」可删——删了就是把刚写的正文删掉。
+     */
+    async function writeRenamedDoc(item, nextName, text) {
+      const oldName = item.fileName;
+      item.fileName = nextName;
+      try {
+        await writeDocText(item, text);
+      } catch (err) {
+        item.fileName = oldName;
+        throw err;
+      }
+      if (state.mode !== "dir" || !oldName || oldName === nextName) return;
+      if (oldName.toLowerCase() === nextName.toLowerCase()) {
+        // 只改大小写：不区分大小写的系统上新旧是同一个文件，两个名字都列得出来才说明是两份
+        const parts = oldName.split("/");
+        let dir = state.dirHandle;
+        for (const p of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(p);
+        const names = [];
+        for await (const n of dir.keys()) names.push(n);
+        if (!names.includes(MP.baseOfPath(oldName)) || !names.includes(MP.baseOfPath(nextName))) return;
+      }
+      await removeRelFile(oldName).catch(() => {});
     }
 
     /** 从旧相对路径取出目录前缀（含尾 /）；根文件返回 "" */
@@ -680,11 +735,13 @@
         return;
       }
       const affected = state.index.items.filter((it) => (it.tagIds || []).includes(id));
-      if (v === "-") {
-        if (!window.confirm(`删除标签「${tag.name}」？`)) return;
+      const same = state.index.tags.find((t) => t.id !== id && t.name === v);
+      if (v === "-" || same) {
+        // 改成已有的名字 = 并入那个标签，否则会出现两个同名标签
+        if (!window.confirm(same ? `已有标签「${v}」，把「${tag.name}」并进去？` : `删除标签「${tag.name}」？`)) return;
         state.index.tags = state.index.tags.filter((t) => t.id !== id);
-        for (const it of state.index.items) it.tagIds = (it.tagIds || []).filter((x) => x !== id);
-        if (state.activeTag === id) state.activeTag = "";
+        for (const it of affected) it.tagIds = [...new Set(it.tagIds.map((x) => (x === id ? same?.id : x)).filter(Boolean))];
+        if (state.activeTag === id) state.activeTag = same?.id || "";
       } else {
         tag.name = v;
       }
@@ -802,7 +859,28 @@
       const start = Math.max(0, bi - 24);
       return (start > 0 ? "…" : "") + body.slice(start, bi + ql.length + 46).replace(/\s+/g, " ").trim();
     }
+    /** 刚启动或离开过本页：文件可能在别的编辑器里改过，正文缓存要先对一遍修改时间 */
+    let bodiesSuspect = true;
+    async function dropStaleBodies() {
+      if (!bodiesSuspect || state.mode !== "dir") return;
+      bodiesSuspect = false;
+      const items = state.index.items.filter(
+        (it) => it.id !== state.currentId && !it.unsaved && (state.bodyCache.has(it.id) || state.persistedIdx.has(it.id))
+      );
+      let next = 0;
+      const check = async () => {
+        while (next < items.length) {
+          const it = items[next++];
+          const file = await resolveRelFileHandle(it.fileName).then((h) => h.getFile()).catch(() => null);
+          if (file && file.lastModified === it.fileMtime) continue;
+          [state.bodyCache, state.persistedIdx, refsCache].forEach((m) => m.delete(it.id));
+        }
+      };
+      await Promise.all(Array.from({ length: 8 }, check));
+    }
+
     async function runSearch(q) {
+      await dropStaleBodies();
       const ql = q.toLowerCase();
       const items = state.index.items || [];
       const hits = [];
@@ -978,16 +1056,16 @@
 
     /** 模式按钮互斥：只显示「切换到另一种模式」的那一个；未选存储时两个都显示供选择 */
     function applyModeUI() {
-      const dirOnly = state.mode === "dir";
+      const dirOnly = state.mode === "dir" && state.connected;
       if (els.importDirBtn) {
         els.importDirBtn.disabled = !dirOnly;
         els.importDirBtn.title = dirOnly
           ? "选择文件夹导入（含子文件夹）：文档自动打上「根文件夹名」标签；.md/.txt 直读；PDF/Office/HTML/图片等经本机桥转 Markdown；跳过 .trash/.history/assets/.git 等"
           : "仅「文件夹」模式可用";
       }
-      const hasMode = Boolean(state.mode);
+      const hasMode = Boolean(state.mode && state.connected);
       if (els.pickDir) {
-        els.pickDir.hidden = hasMode && state.mode === "dir";
+        els.pickDir.hidden = dirOnly;
         els.pickDir.textContent = state.mode === "idb" ? "改用文件夹" : "选择文件夹";
         els.pickDir.title =
           state.mode === "idb"
@@ -995,7 +1073,7 @@
             : "选择本机文件夹作为存储：文档以真实 .md 文件保存，可用 VS Code / Obsidian / Git 直接编辑";
       }
       if (els.useIdb) {
-        els.useIdb.hidden = state.mode === "idb";
+        els.useIdb.hidden = hasMode && state.mode === "idb";
         els.useIdb.disabled = false;
       }
       if (els.importLabel) {
@@ -1204,7 +1282,7 @@
         .filter(Boolean)
         .map((n) => `#${n}`)
         .join(" ");
-      return [it.pinned ? "📌" : "", tags, fmtWhen(it.updatedAt)].filter(Boolean).join(" · ");
+      return [it.pinned ? "📌" : "", MP.dirOfPath(it.fileName), tags, fmtWhen(it.updatedAt)].filter(Boolean).join(" · ");
     }
 
     /** 只更新某一行的标题/副标题/悬停名（保存时不整表重建） */
@@ -1227,7 +1305,7 @@
         .map((n) => `#${escapeHtml(n)}`)
         .join(" ");
       const canDrag = state.sort === "order";
-      return `<button type="button" role="option" aria-selected="${state.selected.has(it.id)}" class="mdm-item${it.id === state.currentId ? " is-active" : ""}${state.selected.has(it.id) ? " is-selected" : ""}" data-id="${escapeHtml(it.id)}" draggable="${canDrag}" title="${escapeHtml(it.title || "")}">
+      return `<button type="button" role="option" aria-selected="${state.selected.has(it.id)}" class="mdm-item${it.id === state.currentId ? " is-active" : ""}${state.selected.has(it.id) ? " is-selected" : ""}" data-id="${escapeHtml(it.id)}" draggable="${canDrag}" title="${escapeHtml(MP.dirOfPath(it.fileName) ? it.fileName : it.title || "")}">
         ${
           canDrag
             ? `<span class="mdm-drag-handle" title="拖动排序" aria-hidden="true">⋮⋮</span>`
@@ -1237,6 +1315,7 @@
           <span class="mdm-item-title">${escapeHtml(it.title || "未命名")}</span>
           <span class="mdm-item-meta hint tight">${[
             it.pinned ? "📌" : "",
+            escapeHtml(MP.dirOfPath(it.fileName)),
             tags,
             fmtWhen(it.updatedAt),
           ]
@@ -1402,8 +1481,9 @@
     function bindEditorScroll() {
       const view = state.view;
       const pv = els.preview;
-      if (!view || !pv || !view.scrollDOM) return;
+      if (!view || !pv || !view.scrollDOM || view.scrollDOM.dataset.mdmScroll) return;
       const sc = view.scrollDOM;
+      sc.dataset.mdmScroll = "1";
       const onEditor = () => {
         if (state.syncing) return;
         const eMax = sc.scrollHeight - sc.clientHeight;
@@ -1477,9 +1557,12 @@
       } catch (_) {}
     }
     try {
-      new MutationObserver(syncEditorTheme).observe(document.documentElement, {
+      new MutationObserver(() => {
+        syncEditorTheme();
+        void recolorCharts().then(() => refreshLightbox());
+      }).observe(document.documentElement, {
         attributes: true,
-        attributeFilter: ["data-theme-scheme", "data-theme-bg"],
+        attributeFilter: ["data-theme-scheme", "data-theme-bg", "data-theme"],
       });
     } catch (_) {}
 
@@ -1532,33 +1615,6 @@
       return viaExec();
     }
 
-    /** 代码语言 → 下载扩展名 */
-    function codeBlockExt(pre) {
-      const cls = pre?.querySelector?.("code")?.className || "";
-      const m = String(cls).match(/language-([a-z0-9_+-]+)/i);
-      const lang = (m?.[1] || "").toLowerCase();
-      const map = {
-        javascript: "js",
-        typescript: "ts",
-        python: "py",
-        markdown: "md",
-        shell: "sh",
-        bash: "sh",
-        zsh: "sh",
-        plaintext: "txt",
-        text: "txt",
-        csharp: "cs",
-        "c++": "cpp",
-        rust: "rs",
-        golang: "go",
-        ruby: "rb",
-        kotlin: "kt",
-        yaml: "yml",
-      };
-      if (!lang || lang === "mermaid") return "txt";
-      return map[lang] || lang.replace(/[^a-z0-9]+/g, "") || "txt";
-    }
-
     function codeBlockPlainText(pre) {
       const code = pre?.querySelector?.("code");
       return String((code || pre)?.innerText || "");
@@ -1609,7 +1665,7 @@
               toast("代码为空");
               return;
             }
-            const ext = codeBlockExt(pre);
+            const ext = F.codeExt(pre.querySelector("code")?.className);
             downloadBlob(new Blob([text], { type: "text/plain;charset=utf-8" }), `code.${ext}`);
             toast(`已下载 code.${ext}`);
           })
@@ -1626,30 +1682,6 @@
         );
         pre.appendChild(bar);
       });
-    }
-
-    function tableToCsv(table) {
-      const rows = [...(table?.querySelectorAll?.("tr") || [])];
-      return rows
-        .map((tr) =>
-          [...tr.children]
-            .map((cell) => {
-              const t = String(cell.innerText || "")
-                .replace(/\r?\n/g, " ")
-                .replace(/"/g, '""');
-              return `"${t}"`;
-            })
-            .join(",")
-        )
-        .join("\n");
-    }
-
-    function tableToHtmlSnippet(table) {
-      const clone = table.cloneNode(true);
-      clone.querySelectorAll(".mdm-table-toolbar").forEach((n) => n.remove());
-      return `<!doctype html><html lang="zh"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" /><title>table</title>
-<style>body{margin:1rem;font-family:system-ui,sans-serif}table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:.35rem .55rem;text-align:left}th{background:#f4f4f5}</style>
-</head><body>${clone.outerHTML}</body></html>`;
     }
 
     /** 表格：放大 / 下载（CSV · HTML），与代码/图表同款 */
@@ -1690,7 +1722,7 @@
         );
         bar.appendChild(
           mkBtn("下载", "下载表格（CSV）", "mdm-table-dl", () => {
-            const csv = tableToCsv(table);
+            const csv = F.tableCsv(table);
             if (!csv.trim()) {
               toast("表格为空");
               return;
@@ -1700,12 +1732,13 @@
           })
         );
         bar.appendChild(
-          mkBtn("HTML", "下载表格为 HTML", "mdm-table-dl-html", () => {
-            downloadBlob(
-              new Blob([tableToHtmlSnippet(table)], { type: "text/html;charset=utf-8" }),
-              "table.html"
-            );
-            toast("已下载 table.html");
+          mkBtn("HTML", "下载表格为 HTML", "mdm-table-dl-html", async () => {
+            try {
+              downloadBlob(new Blob([await F.tableHtml(table, KATEX_BASE)], { type: "text/html;charset=utf-8" }), "table.html");
+              toast("已下载 table.html");
+            } catch (err) {
+              toast(`下载失败：${err.message || err}`);
+            }
           })
         );
         wrap.appendChild(bar);
@@ -1714,28 +1747,6 @@
 
     /** 超大文档：仍默认渲染（不再卡「仍然渲染一次」）；仅拉长去抖并弱化小地图 */
     const LARGE_DOC_CHARS = 120000;
-    // 预览内的锚点链接（如目录 #标题）：拦截掉，避免改 location.hash 被 SPA 路由当成「切换工具」
-    els.preview?.addEventListener("click", (e) => {
-      const a = e.target.closest?.('a[href^="#"]');
-      if (!a) return;
-      const raw = (a.getAttribute("href") || "").slice(1);
-      if (!raw) return;
-      e.preventDefault();
-      e.stopPropagation();
-      let decoded = raw;
-      try { decoded = decodeURIComponent(raw); } catch (_) {}
-      let target = null;
-      try {
-        target = els.preview.querySelector(`#${CSS.escape(decoded)}`);
-      } catch (_) {}
-      // 目录链接的 #标题 可能与 slugify 后的 id 不一致（如标题含空格/标点）→ 按标题文本兜底匹配
-      if (!target) {
-        const want = decoded.trim();
-        target = [...els.preview.querySelectorAll("h1,h2,h3,h4,h5,h6")].find((h) => (h.textContent || "").trim() === want);
-      }
-      if (!target) target = els.preview.querySelector(`[id="${raw}"]`);
-      if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
-    });
     function schedulePreview() {
       window.clearTimeout(state.previewTimer);
       // 按文档大小自适应去抖：长文渲染更贵，延长等待
@@ -1762,7 +1773,7 @@
           if (ok) renderPreview();
         });
       }
-      els.preview.innerHTML = renderMarkdown(src);
+      els.preview.replaceChildren(F.parkRelativeAssets(renderMarkdown(src), isRelativeRef));
       els.preview.querySelectorAll("a[href]").forEach((a) => {
         const href = a.getAttribute("href") || "";
         if (href.startsWith("#")) return;
@@ -1771,6 +1782,8 @@
       });
       applyTaskLists(els.preview);
       applyHeadingAnchors(els.preview);
+      F.noteUnsupportedCharts(els.preview);
+      addSvgFigures();
       addCodeCopyButtons();
       addTableToolbars();
       refreshOutlineHeads();
@@ -1805,7 +1818,16 @@
     }
 
     // ---- 本地资源（图片/视频/音频/附件，存在所选文件夹里，相对路径引用） ----
+    /** 库内路径 → blob URL */
     const assetUrlCache = new Map();
+    /** 「文档路径\n引用原文」→ 库内路径：重渲时能立刻换上，图片不闪 */
+    const assetPathCache = new Map();
+    /** 换库后同名路径是另一张图，缓存必须作废 */
+    function clearAssetCache() {
+      for (const url of assetUrlCache.values()) URL.revokeObjectURL(url);
+      assetUrlCache.clear();
+      assetPathCache.clear();
+    }
     function blobToDataUrl(blob) {
       return new Promise((resolve, reject) => {
         const r = new FileReader();
@@ -1814,10 +1836,13 @@
         r.readAsDataURL(blob);
       });
     }
-    function findItemByFileName(name) {
-      const n = String(name || "").split("/").pop();
-      return (state.index.items || []).find((x) => x.fileName === n) || null;
+    const docPaths = () => new Set((state.index.items || []).map((x) => x.fileName).filter(Boolean));
+    /** 正文里的 .md 链接 → 库里那篇 */
+    function findDocByRef(docPath, ref, paths = docPaths()) {
+      const hit = MP.matchDocRef(docPath, ref, paths);
+      return hit ? state.index.items.find((x) => x.fileName === hit) : null;
     }
+    const currentDocPath = () => findItem(state.currentId)?.fileName || "";
 
     function parseTableAt(lines, idx) {
       return MP.parseTableAt ? MP.parseTableAt(lines, idx) : null;
@@ -1837,69 +1862,62 @@
           .join("\n")
       );
     }
-    function replaceDocRefs(text, oldName, newName) {
-      return MP.replaceDocRefs ? MP.replaceDocRefs(text, oldName, newName) : { text, count: 0 };
-    }
-
     /** 改名后同步其它文档里的引用（当前文档若未保存则直接改编辑器，避免覆盖编辑） */
     async function updateIncomingRefsBatch(pairs) {
       const list = (pairs || []).filter((p) => p && p[0] && p[1] && p[0] !== p[1]);
       if (!list.length) return 0;
-      let updated = 0;
-      let currentWritten = false;
-      for (const it of state.index.items || []) {
-        try {
-          const isCur = it.id === state.currentId;
-          if (isCur && state.dirty && state.view) {
-            let text = getEditorText();
-            let changed = 0;
-            for (const [o, n] of list) {
-              const rr = replaceDocRefs(text, o, n);
-              if (rr.count) {
-                text = rr.text;
-                changed += rr.count;
-              }
-            }
-            if (changed) {
-              setEditorText(text);
-              state.dirty = true;
-              updateSaveBtn();
-              updated++;
-            }
-            continue;
-          }
-          const raw = await readDocText(it);
-          const fm = parseFrontMatter(raw);
-          let body = fm.body;
-          let changed = 0;
-          for (const [o, n] of list) {
-            const rr = replaceDocRefs(body, o, n);
-            if (rr.count) {
-              body = rr.text;
-              changed += rr.count;
-            }
-          }
-          if (!changed) continue;
-          const hadFm = /^\uFEFF?---\r?\n/.test(String(raw));
-          await writeDocText(it, hadFm ? buildFrontMatterBlock({ ...it, fmHead: fm.head }, body) : body);
-          state.bodyCache.set(it.id, body);
-          state.persistedIdx.delete(it.id);
-          it.updatedAt = Date.now();
-          updated++;
-          if (isCur) currentWritten = true;
-        } catch (_) {}
+      // 同名消歧要看改名前有哪些文档
+      const before = docPaths();
+      for (const [o, n] of list) {
+        before.delete(n);
+        before.add(o);
       }
-      if (currentWritten && !state.dirty) {
-        const cur = findItem(state.currentId);
-        if (cur && state.view) {
-          try {
-            const raw = await readDocText(cur);
-            const fm = parseFrontMatter(raw);
-            cur.fmHead = fm.head || "";
-            setEditorText(fm.body);
-            renderPreview();
-          } catch (_) {}
+      const retarget = (it, text) => {
+        const own = list.find(([, n]) => n === it.fileName)?.[0] || it.fileName;
+        return list.reduce(
+          (acc, [o, n]) => {
+            const rr = MP.replaceDocRefs(acc.text, o, n, own, before);
+            return { text: rr.text, count: acc.count + rr.count };
+          },
+          { text, count: 0 }
+        );
+      };
+      let updated = 0;
+      // 当前这篇改编辑器里的正文，随保存一起落盘；直接写文件会和正在编辑的内容打架
+      const cur = findItem(state.currentId);
+      const mine = cur && !cur.unsaved ? retarget(cur, getEditorText()) : null;
+      if (mine?.count) {
+        const wasClean = !state.dirty;
+        setEditorText(mine.text);
+        state.dirty = true;
+        updateSaveBtn();
+        renderPreview();
+        if (wasClean || state.autosave) void saveCurrent({ silent: true }); // 不能等：这里可能就在保存流程里
+        updated += 1;
+      }
+      // 其余以磁盘为准（缓存可能落后于外部编辑器）；并行读，大库也不用等太久
+      const others = (state.index.items || []).filter((it) => it !== cur && !it.unsaved);
+      const hits = [];
+      let next = 0;
+      const scan = async () => {
+        while (next < others.length) {
+          const it = others[next++];
+          const fm = parseFrontMatter(await readDocText(it).catch(() => ""));
+          const out = retarget(it, fm.body);
+          if (out.count) hits.push({ it, fm, text: out.text });
         }
+      };
+      await Promise.all(Array.from({ length: 8 }, scan));
+      for (const { it, fm, text } of hits) {
+        try {
+          await writeDocText(it, fm.head ? buildFrontMatterBlock({ ...it, fmHead: fm.head }, text) : text);
+          state.bodyCache.set(it.id, text);
+          state.persistedIdx.delete(it.id);
+          refsCache.delete(it.id);
+          it.updatedAt = Date.now();
+          updated += 1;
+          if (it.id === state.currentId && !state.dirty) void openDoc(it.id); // 扫描期间刚被打开：换成改好的
+        } catch (_) {}
       }
       return updated;
     }
@@ -1988,7 +2006,7 @@
       if (e.key === "Escape" && els.modal && !els.modal.hidden) closeModal();
     });
     document.addEventListener("keydown", (e) => {
-      if (!(e.ctrlKey || e.metaKey) || e.shiftKey || String(e.key).toLowerCase() !== "z") return;
+      if (!panelActive() || !(e.ctrlKey || e.metaKey) || e.shiftKey || String(e.key).toLowerCase() !== "z") return;
       const t = e.target;
       if (t && (t.closest?.(".cm-editor") || t.tagName === "INPUT" || t.tagName === "TEXTAREA")) return;
       if (state.lastDeleted && undoDelete()) e.preventDefault();
@@ -2222,65 +2240,94 @@
         ? MP.isRelativeRef(v)
         : Boolean(v) && !/^(https?:|data:|blob:|#|mailto:|tel:|\/\/)/i.test(v);
     }
+    /**
+     * 正文引用 → 库内文件：先按文档所在目录，再按库根。
+     * @returns {Promise<{ path: string, blob: Blob }|null>}
+     */
+    async function readRefBlob(docPath, ref) {
+      for (const path of MP.resolveRefCandidates(docPath, ref)) {
+        try {
+          return { path, blob: await readAssetBlob(path) };
+        } catch (_) {
+          /* 试下一个候选 */
+        }
+      }
+      return null;
+    }
+
+    function setAssetUrl(el, path) {
+      const isLink = el.tagName === "A";
+      el.setAttribute(isLink ? "href" : "src", assetUrlCache.get(path));
+      el.setAttribute("data-mdm-asset", path);
+      if (!isLink) return;
+      el.setAttribute("download", MP.baseOfPath(path));
+      el.setAttribute("target", "_blank");
+      el.setAttribute("rel", "noopener noreferrer");
+    }
+
     async function resolvePreviewAssets() {
       if (!state.mode || !els.preview) return;
-      const nodes = [...els.preview.querySelectorAll("img, video, audio, source, a[href]")];
-      for (const el of nodes) {
-        const attr = el.tagName === "A" ? "href" : "src";
-        const v = el.getAttribute(attr) || "";
-        if (!isRelativeRef(v)) continue;
-        const rel = v.replace(/^\.\//, "").replace(/^\/+/, "");
-        if (el.tagName === "A" && /\.(md|markdown)$/i.test(rel)) {
-          const target = findItemByFileName(rel);
-          if (target) {
-            el.setAttribute("data-mdm-open", target.id);
-            el.setAttribute("href", "#");
-            el.removeAttribute("download");
-            continue;
-          }
-        }
-        if (assetUrlCache.has(rel)) {
-          el.setAttribute(attr, assetUrlCache.get(rel));
+      const docPath = currentDocPath();
+      const paths = docPaths();
+      const pending = [];
+      for (const el of els.preview.querySelectorAll("[data-md-ref]")) {
+        const ref = el.getAttribute("data-md-ref");
+        const target = el.tagName === "A" && /\.(md|markdown)$/i.test(ref.replace(/[?#].*$/, "")) && findDocByRef(docPath, ref, paths);
+        if (target) {
+          el.setAttribute("data-mdm-open", target.id);
+          el.setAttribute("href", "#");
+          el.removeAttribute("target");
           continue;
         }
-        try {
-          const blob = await readAssetBlob(rel);
-          const url = URL.createObjectURL(blob);
-          assetUrlCache.set(rel, url);
-          if (assetUrlCache.size > 80) {
-            const first = assetUrlCache.keys().next().value;
-            try {
-              URL.revokeObjectURL(assetUrlCache.get(first));
-            } catch (_) {}
-            assetUrlCache.delete(first);
-          }
-          el.setAttribute(attr, url);
-          el.setAttribute("data-mdm-asset", rel);
-          if (el.tagName === "A") {
-            el.setAttribute("download", rel.split("/").pop() || "");
-            el.setAttribute("target", "_blank");
-            el.setAttribute("rel", "noopener noreferrer");
-          }
-        } catch (_) {
-          if (el.tagName === "IMG") {
+        const known = assetPathCache.get(`${docPath}\n${ref}`);
+        if (known && assetUrlCache.has(known)) setAssetUrl(el, known);
+        else pending.push({ el, ref });
+      }
+      await Promise.all(
+        pending.map(async ({ el, ref }) => {
+          const hit = await readRefBlob(docPath, ref);
+          if (hit) {
+            if (!assetUrlCache.has(hit.path)) assetUrlCache.set(hit.path, URL.createObjectURL(hit.blob));
+            assetPathCache.set(`${docPath}\n${ref}`, hit.path);
+            setAssetUrl(el, hit.path);
+          } else if (el.tagName === "IMG") {
             el.classList.add("mdm-img-missing");
-            el.alt = el.alt || `图片缺失：${rel}`;
+            el.alt = el.alt || `图片缺失：${MP.decodeRef(ref)}`;
           }
+        })
+      );
+      // 只淘汰当前预览没在用的：正在显示的图还要放大、下载
+      if (assetUrlCache.size > 80) {
+        const inUse = new Set([...els.preview.querySelectorAll("[data-mdm-asset]")].map((el) => el.getAttribute("data-mdm-asset")));
+        for (const [path, url] of [...assetUrlCache]) {
+          if (assetUrlCache.size <= 80) break;
+          if (inUse.has(path)) continue;
+          URL.revokeObjectURL(url);
+          assetUrlCache.delete(path);
         }
       }
     }
-    /** 收集正文里引用的本地资源（图/视频/音频/附件链接） */
-    function collectReferencedAssets(text) {
-      if (MP.collectRefs) return MP.collectRefs(text);
-      const refs = new Set();
-      const s = String(text || "");
-      for (const re of [/!\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, /(?:src|href)\s*=\s*["']([^"']+)["']/gi]) {
-        let m;
-        while ((m = re.exec(s))) if (isRelativeRef(m[1])) refs.add(m[1].replace(/^\.\//, "").replace(/^\/+/, ""));
-      }
-      return [...refs];
-    }
-    async function inlineAssetsForExport(html) {
+    // 图片在外部被改过：旧 blob 会加载失败，重读一次
+    els.preview?.addEventListener(
+      "error",
+      (e) => {
+        const el = e.target;
+        const path = el?.getAttribute?.("data-mdm-asset");
+        if (!path || el.dataset.mdmRetried) return;
+        el.dataset.mdmRetried = "1";
+        assetUrlCache.delete(path);
+        readAssetBlob(path).then(
+          (blob) => {
+            assetUrlCache.set(path, URL.createObjectURL(blob));
+            setAssetUrl(el, path);
+          },
+          () => el.classList.add("mdm-img-missing")
+        );
+      },
+      true
+    );
+
+    async function inlineAssetsForExport(html, docPath) {
       if (!state.mode) return html;
       let root;
       try {
@@ -2293,18 +2340,26 @@
         const attr = el.tagName === "A" ? "href" : "src";
         const v = el.getAttribute(attr) || "";
         if (!isRelativeRef(v)) continue;
-        const rel = v.replace(/^\.\//, "").replace(/^\/+/, "");
-        try {
-          const blob = await readAssetBlob(rel);
-          if (blob.size > 12 * 1024 * 1024) continue; // 过大不内联
-          el.setAttribute(attr, await blobToDataUrl(blob));
-        } catch (_) {}
+        const hit = await readRefBlob(docPath, v);
+        if (!hit || hit.blob.size > 12 * 1024 * 1024) continue; // 过大不内联
+        el.setAttribute(attr, await blobToDataUrl(hit.blob));
       }
       return root.innerHTML;
     }
 
     // ---- Mermaid（按需懒加载，5MB+ 只在出现 mermaid 代码块时加载） ----
     let mermaidLoading = null;
+    async function ensureMermaidLib() {
+      if (window.mermaid) return true;
+      try {
+        if (!mermaidLoading) mermaidLoading = window.DevToolsLazy?.loadVendor?.("mermaid");
+        await mermaidLoading;
+      } catch (_) {
+        mermaidLoading = null; // 下次再试，别因一次断网永远画不出
+        return false;
+      }
+      return Boolean(window.mermaid);
+    }
     /** 离屏测量容器：传给 mermaid.render 第三参，避免临时 SVG 挂到 document.body（底部闪条根因） */
     let mermaidStage = null;
 
@@ -2366,7 +2421,7 @@
       clearMermaidStage();
     }
 
-    function markMermaidBlockError(pre, err) {
+    function markMermaidBlockError(pre, err, source) {
       if (!pre) return;
       pre.classList.add("mdm-mermaid-error");
       // tip 插在 pre 前面，不要用 pre.querySelector（会找不到并叠多层）
@@ -2376,10 +2431,7 @@
         tip.className = "hint tight mdm-mermaid-err-tip";
         pre.insertAdjacentElement("beforebegin", tip);
       }
-      const msg = String(err?.message || err || "").trim();
-      tip.textContent = msg
-        ? `Mermaid 语法未就绪：${msg.replace(/\s+/g, " ").slice(0, 120)}`
-        : "Mermaid 语法未就绪（编辑完整后会自动出图）";
+      tip.textContent = `图表没画出来：${F.mermaidErrorHint(err, source)}`;
     }
 
     function clearMermaidBlockError(pre) {
@@ -2389,8 +2441,8 @@
       if (tip?.classList?.contains("mdm-mermaid-err-tip")) tip.remove();
     }
 
-    /** 图表导出 SVG 串缓存：放大时少一次同步 clone+serialize */
-    const mermaidExportCache = new WeakMap();
+    /** 图表容器 → Mermaid 源码：切主题时按源码重画 */
+    const chartSource = new WeakMap();
 
     /** 图表角标「放大 / 下载」：不抢正文双击选词 / 划词复制 */
     function decorateMermaidDiv(div) {
@@ -2415,93 +2467,104 @@
       }
     }
 
-    function queueMermaidExportCache(div) {
-      if (!div) return;
-      window.requestAnimationFrame(() => {
-        try {
-          const svg = div.querySelector("svg");
-          if (!svg || !div.isConnected) return;
-          mermaidExportCache.set(div, mermaidSvgForExport(svg));
-        } catch (_) {}
+    /** 文档里直接写的 <svg>：和图表一样能放大、下载 */
+    function addSvgFigures() {
+      F.inlineSvgFigures(els.preview).forEach((svg) => {
+        const div = document.createElement("div");
+        div.className = "mdm-mermaid mdm-svg-figure";
+        svg.replaceWith(div);
+        div.appendChild(svg);
+        decorateMermaidDiv(div);
       });
     }
 
-    function mountMermaidFigure(pre, svgHtml) {
+    function mountMermaidFigure(pre, svgHtml, source, scheme) {
       const div = document.createElement("div");
       div.className = "mdm-mermaid";
+      div.dataset.scheme = scheme;
       div.innerHTML = svgHtml;
+      chartSource.set(div, source);
       decorateMermaidDiv(div);
       pre.replaceWith(div);
-      queueMermaidExportCache(div);
       return div;
     }
 
     async function renderMermaidBlocks() {
       if (!els.preview) return;
-      const codes = [...els.preview.querySelectorAll("pre > code.language-mermaid, code.language-mermaid")];
+      const codes = [...els.preview.querySelectorAll("pre > code.language-mermaid")];
       if (!codes.length) {
         scrubMermaidErrorArtifacts("");
         return;
       }
-      // 先看缓存：源码没变就直接用缓存 SVG，避免每次编辑重渲所有图表
+      const scheme = F.pageScheme();
+      // 源码和明暗都没变就直接用缓存，避免每次编辑重渲所有图表
       const pending = [];
       for (const code of codes) {
-        const src = code.textContent || "";
-        const cached = state.mermaidCache.get(src);
-        const pre = code.closest("pre") || code.parentElement;
-        if (cached && !/Syntax error in text/i.test(cached)) {
-          clearMermaidBlockError(pre);
-          mountMermaidFigure(pre, cached);
-        } else {
-          pending.push({ pre, src });
-        }
+        const source = (code.textContent || "").trim();
+        const cached = state.mermaidCache.get(`${scheme}::${source}`);
+        if (cached) mountMermaidFigure(code.parentElement, cached, source, scheme);
+        else if (source) pending.push({ pre: code.parentElement, source });
       }
-      if (!pending.length) return;
-      if (!window.mermaid) {
+      for (const { pre, source } of pending) {
+        if (!pre.isConnected) continue; // 已被下一次重渲换掉
         try {
-          if (!mermaidLoading) mermaidLoading = window.DevToolsLazy?.loadVendor?.("mermaid");
-          await mermaidLoading;
-        } catch (_) {
-          return;
+          const svg = await drawMermaid(source, scheme);
+          if (!pre.isConnected) continue;
+          clearMermaidBlockError(pre);
+          mountMermaidFigure(pre, svg, source, scheme);
+        } catch (err) {
+          if (pre.isConnected) markMermaidBlockError(pre, err, source);
         }
       }
-      if (!window.mermaid) return;
-      try {
-        // suppressErrorRendering：禁止把「Syntax error… mermaid version」大图插到页面底部
-        window.mermaid.initialize({
-          startOnLoad: false,
-          securityLevel: "strict",
-          suppressErrorRendering: true,
-          theme: document.documentElement.dataset.themeScheme === "light" ? "default" : "dark",
-        });
-      } catch (_) {}
-      const stage = ensureMermaidStage();
-      scrubMermaidErrorArtifacts("");
-      for (const { pre, src } of pending) {
+      // 画的途中切了主题：补一次
+      await recolorCharts();
+    }
+
+    let mermaidQueue = Promise.resolve();
+    /** 逐张排队：mermaid.initialize 是全局的，预览与导出并发会串主题 */
+    function drawMermaid(source, scheme) {
+      const job = mermaidQueue.then(async () => {
+        const key = `${scheme}::${source}`;
+        const cached = state.mermaidCache.get(key);
+        if (cached) return cached;
+        if (!(await ensureMermaidLib())) throw new Error("Mermaid 未加载，请检查网络后刷新");
+        const { src, restore } = F.prepareMermaid(source);
         const id = `mmd${Math.random().toString(36).slice(2, 9)}`;
+        const stage = ensureMermaidStage();
+        // suppressErrorRendering：禁止把「Syntax error… mermaid version」大图插到页面底部
+        window.mermaid.initialize(F.mermaidConfig(scheme));
         try {
           // 第三参 container：在离屏 stage 内测量，根治 body 全宽临时 SVG 闪底栏
-          const { svg } = stage
-            ? await window.mermaid.render(id, src, stage)
-            : await window.mermaid.render(id, src);
+          const { svg } = await window.mermaid.render(id, src, stage);
+          if (!svg || /Syntax error in text/i.test(svg)) throw new Error("图表语法有误");
+          const out = restore(svg);
+          state.mermaidCache.set(key, out);
+          if (state.mermaidCache.size > 80) state.mermaidCache.delete(state.mermaidCache.keys().next().value);
+          return out;
+        } finally {
           scrubMermaidErrorArtifacts(id);
-          if (!svg || /Syntax error in text/i.test(svg)) {
-            throw new Error("图表语法有误");
-          }
-          state.mermaidCache.set(src, svg);
-          if (state.mermaidCache.size > 80) {
-            const first = state.mermaidCache.keys().next().value;
-            state.mermaidCache.delete(first);
-          }
-          clearMermaidBlockError(pre);
-          mountMermaidFigure(pre, svg);
-        } catch (err) {
-          scrubMermaidErrorArtifacts(id);
-          markMermaidBlockError(pre, err);
         }
+      });
+      mermaidQueue = job.catch(() => {});
+      return job;
+    }
+
+    /** 站点主题换了明暗：预览里的图表重画，否则深色线条留在浅底上看不见 */
+    async function recolorCharts() {
+      for (const div of els.preview?.querySelectorAll(".mdm-mermaid") || []) {
+        const scheme = F.pageScheme();
+        const source = chartSource.get(div);
+        if (!source || div.dataset.scheme === scheme) continue;
+        try {
+          const svg = await drawMermaid(source, scheme);
+          const old = div.querySelector("svg");
+          if (!div.isConnected || !old || F.pageScheme() !== scheme) continue;
+          const box = document.createElement("div");
+          box.innerHTML = svg;
+          old.replaceWith(box.firstElementChild);
+          div.dataset.scheme = scheme;
+        } catch (_) {}
       }
-      clearMermaidStage();
-      scrubMermaidErrorArtifacts("");
     }
 
     // ---- 编辑器内插入资源：图片/视频/音频/任意文件 → 存到 assets/ → 插入对应 Markdown ----
@@ -2582,7 +2645,8 @@
       for (const f of list) {
         try {
           const a = await saveAsset(f);
-          parts.push(markdownForAsset(f, a.rel, singleImg ? alt : undefined));
+          // 子目录里的文档要写成 ../assets/…，在 VS Code / GitHub 里打开才也能显示
+          parts.push(markdownForAsset(f, MP.encodeRefPath(MP.relativeRef(currentDocPath(), a.rel)), singleImg ? alt : undefined));
         } catch (err) {
           setErr(`插入失败（${f.name}）：${err.message || err}`);
         }
@@ -2612,6 +2676,9 @@
       }[kind];
       if (!tpl) return;
       view.dispatch(view.state.replaceSelection(tpl()));
+      // 空的成对符号：光标放到中间，直接接着写
+      const inner = { code: 4, "math-inline": 1, "math-block": 3 }[kind];
+      if (!selected && inner) view.dispatch({ selection: { anchor: sel.from + inner } });
       view.focus();
     }
 
@@ -2668,115 +2735,156 @@
       }
       setSaveStatus("清理中…");
       try {
+        // 先把文件夹里没入库的文档收进来，它们引用的图也不能删
+        if (state.mode === "dir") await syncFolderIndex();
         const used = new Set();
-        const items = state.index.items || [];
-        let i = 0;
-        const worker = async () => {
-          while (i < items.length) {
-            const it = items[i++];
-            let text = state.bodyCache.has(it.id) ? state.bodyCache.get(it.id) : state.persistedIdx.get(it.id);
-            if (text == null) {
-              try {
-                text = await readDocText(it);
-                state.bodyCache.set(it.id, text);
-              } catch (_) {
-                text = "";
-              }
+        const texts = [];
+        const unread = [];
+        for (const it of state.index.items) {
+          if (it.unsaved && it.id !== state.currentId) continue;
+          try {
+            const text = it.id === state.currentId ? getEditorText() : await readDocText(it);
+            texts.push(text);
+            for (const ref of MP.collectRawRefs(text)) {
+              for (const path of MP.resolveRefCandidates(it.fileName, ref)) used.add(path);
             }
-            for (const rel of collectReferencedAssets(text)) used.add(rel);
+          } catch (_) {
+            unread.push(it.title);
           }
-        };
-        await Promise.all(Array.from({ length: 6 }, worker));
-        const all = await listAssetNames();
-        const orphans = all.filter((n) => !used.has(n));
+        }
+        if (unread.length) {
+          setErr(`有 ${unread.length} 篇文档读不出来（${unread.slice(0, 3).join("、")}），先不清理，免得误删它们的图片`);
+          return;
+        }
+        // 回收站里的文档还能恢复，它们的图也留着
+        for (const t of await listTrash()) texts.push(await readTrashText(t.key).catch(() => ""));
+        const all = texts.join("\n");
+        const orphans = (await listAssetNames()).filter((path) => {
+          if (used.has(path)) return false;
+          // 兜底：正文里任何写法提到过这个文件名都算在用
+          const base = MP.baseOfPath(path);
+          return ![base, encodeURI(base), encodeURIComponent(base), MP.encodeRefPath(base)].some((n) => all.includes(n));
+        });
+        renderSidebar();
         if (!orphans.length) {
-          setSaveStatus("");
           toast("没有可清理的未引用资源");
           return;
         }
-        if (!window.confirm(`发现 ${orphans.length} 个未被引用的资源，删除？`)) {
-          setSaveStatus("");
-          return;
-        }
+        const names = orphans.slice(0, 12).map((p) => MP.baseOfPath(p)).join("\n");
+        const more = orphans.length > 12 ? "\n…" : "";
+        if (!window.confirm(`发现 ${orphans.length} 个没有任何文档引用的资源，永久删除？\n\n${names}${more}`)) return;
         for (const n of orphans) await removeAsset(n);
-        setSaveStatus(`已清理 ${orphans.length} 个未引用资源`);
-        toast(`已清理 ${orphans.length} 个`);
+        toast(`已清理 ${orphans.length} 个未引用资源`);
       } catch (err) {
         setErr(`清理失败：${err.message || err}`);
+      } finally {
+        setSaveStatus("");
       }
     }
 
-    /** 重新扫描文件夹：把目录里已有但未纳入索引的 .md 加进来 */
-    /** 改名识别：索引里缺失的条目 ↔ 文件夹里未索引的新文件，按内容（或唯一匹配）判定为改名 */
-    async function reconcileRenames(folderFiles) {
+    const squash = (s) => String(s || "").replace(/\s+/g, " ").trim();
+
+    /** 索引条目里跟着文件走的字段 */
+    function fileFacts(name, file, text) {
+      const fm = parseFrontMatter(text);
+      return {
+        fileName: name,
+        title: fm.title || MP.baseOfPath(name).replace(/\.[^.]+$/, ""),
+        fmHead: fm.head || "",
+        fileMtime: file.lastModified || 0,
+        size: file.size,
+        excerpt: squash(fm.body).slice(0, 160),
+        body: fm.body,
+      };
+    }
+
+    async function readFileFacts(name) {
+      const file = await (await resolveRelFileHandle(name)).getFile();
+      return fileFacts(name, file, MP.decodeTextSmart(new Uint8Array(await file.arrayBuffer())));
+    }
+
+    /**
+     * 外部改名 / 挪目录识别：索引里找不到文件的条目 ↔ 文件夹里没入库的文件。
+     * 只认硬证据（正文相同、开头相同、修改时间相同、同名换目录）；宁可当新文档，
+     * 也不能把毫不相干的文件安到旧条目上——那样一保存就会把真实文件冲掉。
+     */
+    async function reconcileRenames(onDisk) {
       const items = state.index.items || [];
-      const missing = items.filter((it) => it.fileName && !folderFiles.has(it.fileName));
-      const fresh = [...folderFiles].filter((n) => !items.some((x) => x.fileName === n));
-      if (!missing.length || !fresh.length) return { renamed: 0, remaining: fresh };
-      const norm = (s) => String(s || "").replace(/\s+/g, " ").trim();
-      const used = new Set();
-      let renamed = 0;
-      const remaining = [];
+      const known = new Set(items.map((x) => x.fileName));
+      const fresh = [...onDisk].filter((n) => !known.has(n));
+      const missing = new Set(items.filter((it) => it.fileName && !it.unsaved && !onDisk.has(it.fileName)));
+      if (!missing.size || !fresh.length) return { renamed: 0, remaining: fresh };
+      const facts = new Map();
       for (const name of fresh) {
-        let text = "";
-        let mtime = 0;
-        try {
-          const fh = await resolveRelFileHandle(name);
-          const f = await fh.getFile();
-          mtime = f.lastModified || 0;
-          text = await f.text();
-        } catch (_) {}
-        const fm0 = parseFrontMatter(text);
-        const body = norm(fm0.body);
-        let target = null;
-        if (body) {
-          target = missing.find((it) => {
-            if (used.has(it.id)) return false;
-            const cached = state.bodyCache.get(it.id) || state.persistedIdx.get(it.id);
-            return cached != null && norm(parseFrontMatter(cached).body) === body;
-          });
-        }
-        // 2) 时间邻近匹配（外部改名后 mtime 通常与原记录接近）
-        if (!target) {
-          let best = null;
-          let bestDiff = Infinity;
-          for (const it of missing) {
-            if (used.has(it.id)) continue;
-            const t = Number(it.fileMtime || it.updatedAt || 0);
-            if (!t) continue;
-            const d = Math.abs((mtime || 0) - t);
-            if (d < bestDiff) {
-              bestDiff = d;
-              best = it;
-            }
-          }
-          if (best && mtime && bestDiff <= 10 * 60 * 1000) target = best;
-        }
-        // 3) 只剩一对一 → 直接判定改名
-        if (!target && missing.filter((it) => !used.has(it.id)).length === 1) {
-          target = missing.find((it) => !used.has(it.id));
-        }
-        if (!target) {
-          remaining.push(name);
-          continue;
-        }
-        used.add(target.id);
-        target.fileName = name;
-        const baseName = String(name).split("/").pop() || name;
-        const derived = baseName.replace(/\.[^.]+$/, "");
-        target.title = fm0.title || derived;
-        target.titleSaved = target.title;
-        target.fmHead = fm0.head || target.fmHead || "";
-        if (text) {
-          state.bodyCache.set(target.id, fm0.body);
-          state.persistedIdx.delete(target.id);
-          target.size = new Blob([fm0.body]).size;
-          target.excerpt = norm(fm0.body).slice(0, 160);
-        }
-        target.updatedAt = Date.now();
-        renamed += 1;
+        const f = await readFileFacts(name).catch(() => null);
+        if (f) facts.set(name, f);
       }
-      return { renamed, remaining };
+      // 证据从硬到软分轮匹配：弱证据不能抢走强证据该认的那篇
+      const rules = [
+        (it, f) => {
+          const cached = state.bodyCache.get(it.id) ?? state.persistedIdx.get(it.id);
+          return Boolean(squash(f.body)) && cached != null && squash(parseFrontMatter(cached).body) === squash(f.body);
+        },
+        (it, f) => f.excerpt.length >= 20 && squash(it.excerpt) === f.excerpt,
+        (it, f) => f.fileMtime > 0 && it.fileMtime === f.fileMtime, // 改名不会动修改时间
+        (it, f) => MP.baseOfPath(it.fileName) === MP.baseOfPath(f.fileName),
+      ];
+      const matched = new Set();
+      for (const rule of rules) {
+        for (const [name, f] of facts) {
+          const hits = matched.has(name) ? [] : [...missing].filter((it) => rule(it, f));
+          if (hits.length !== 1) continue;
+          const [target] = hits;
+          missing.delete(target);
+          matched.add(name);
+          const { body, ...rest } = f;
+          // 在外面改了文件名，头部的 title 还是旧的：标题以新文件名为准
+          const stem = (p) => MP.baseOfPath(p).replace(/\.[^.]+$/, "");
+          if (stem(name) !== stem(target.fileName) && rest.title === target.title) rest.title = stem(name);
+          Object.assign(target, rest, { titleSaved: rest.title });
+          state.bodyCache.set(target.id, body);
+          state.persistedIdx.delete(target.id);
+          if (target.id === state.currentId && els.title && !state.dirty) els.title.value = target.title;
+        }
+      }
+      return { renamed: matched.size, remaining: fresh.filter((n) => !matched.has(n)) };
+    }
+
+    /**
+     * 把文件夹里的 .md（含子目录）同步进索引：认出外部改名，补上没入库的。
+     * @returns {Promise<{ added: number, renamed: number }>}
+     */
+    async function syncFolderIndex(onProgress) {
+      const listed = await listLibraryMdRelPaths(state.dirHandle);
+      const { renamed, remaining } = await reconcileRenames(new Set(listed));
+      remaining.sort((a, b) => a.localeCompare(b, "zh"));
+      const found = new Array(remaining.length);
+      let next = 0;
+      let done = 0;
+      const worker = async () => {
+        while (next < remaining.length) {
+          const i = next++;
+          // 读不出（被占用等）也先列出来，点开时再报具体原因；扫描途中被改名 / 删掉的不列
+          const facts = await readFileFacts(remaining[i]).catch((err) =>
+            err?.name === "NotFoundError" ? null : fileFacts(remaining[i], {}, "")
+          );
+          if (!facts) continue;
+          const { body, ...rest } = facts;
+          const at = rest.fileMtime || Date.now();
+          found[i] = { id: uid(), ...rest, titleSaved: rest.title, tagIds: [], createdAt: at, updatedAt: at };
+          done += 1;
+          if (done % 25 === 0) onProgress?.(done, remaining.length);
+        }
+      };
+      await Promise.all(Array.from({ length: 8 }, worker));
+      const known = new Set(state.index.items.map((x) => x.fileName));
+      const added = found.filter((it) => it && !known.has(it.fileName));
+      state.index.items.push(...added);
+      if (added.length || renamed) {
+        normalizeOrders();
+        await saveIndexToStorage();
+      }
+      return { added: added.length, renamed };
     }
 
     async function rescanFolder() {
@@ -2786,47 +2894,16 @@
       }
       setSaveStatus("扫描文件夹…");
       try {
-        const known = new Set((state.index.items || []).map((x) => x.fileName));
-        const listed = await listLibraryMdRelPaths(state.dirHandle);
-        const folderFiles = new Set(listed);
-        // 先做改名识别，避免外部改名后出现重复文档
-        const rec = await reconcileRenames(folderFiles);
-        let added = 0;
-        for (const name of rec.remaining) {
-          if (known.has(name)) continue;
-          let text = "";
-          try {
-            const fh = await resolveRelFileHandle(name);
-            text = await (await fh.getFile()).text();
-          } catch (_) {}
-          const fm = parseFrontMatter(text);
-          const baseName = String(name).split("/").pop() || name;
-          const title = fm.title || baseName.replace(/\.[^.]+$/, "");
-          state.index.items.push({
-            id: uid(),
-            title,
-            titleSaved: title,
-            fileName: name,
-            fmHead: fm.head || "",
-            // 标签栏只展示用户自己建的标签；扫描入库不自动从 front-matter 建标签
-            tagIds: [],
-            createdAt: Date.now(),
-            updatedAt: Date.now(),
-            size: new Blob([fm.body]).size,
-            excerpt: fm.body.replace(/\s+/g, " ").trim().slice(0, 160),
-          });
-          added += 1;
-        }
-        normalizeOrders();
-        await saveIndexToStorage();
+        const res = await syncFolderIndex((n, total) => setSaveStatus(`扫描文件夹… ${n}/${total}`));
         renderSidebar();
-        setSaveStatus("");
         const parts = [];
-        if (rec.renamed) parts.push(`识别改名 ${rec.renamed} 篇`);
-        if (added) parts.push(`新增 ${added} 篇`);
+        if (res.renamed) parts.push(`识别改名 ${res.renamed} 篇`);
+        if (res.added) parts.push(`新增 ${res.added} 篇`);
         toast(parts.length ? `已同步：${parts.join(" · ")}` : "没有变化");
       } catch (err) {
         setErr(`扫描失败：${err.message || err}`);
+      } finally {
+        setSaveStatus("");
       }
     }
 
@@ -2836,40 +2913,70 @@
       if (typeof window.JSZip !== "function") await ensureVendor("jszip");
       if (typeof window.JSZip !== "function") throw new Error("ZIP 库未就绪");
       const zip = new window.JSZip();
-      zip.file(INDEX_FILE, JSON.stringify(state.index, null, 2));
-      for (const it of state.index.items || []) {
-        let text = state.bodyCache.get(it.id);
-        if (text == null) {
-          try {
-            text = await readDocText(it);
-            state.bodyCache.set(it.id, text);
-          } catch (_) {
-            text = "";
+      const index = indexForSave();
+      zip.file(INDEX_FILE, JSON.stringify(index, null, 2));
+      const failed = [];
+      const files = new Set(await listAssetNames());
+      const paths = docPaths();
+      for (const it of index.items) {
+        try {
+          // 备份必须读现存文件：缓存可能是旧的，也不带 front matter
+          const text = await readDocText(it);
+          zip.file(it.fileName, text);
+          // assets/ 之外被引用到的（如 子目录/img/a.png）也要带上
+          for (const ref of MP.collectRawRefs(text)) {
+            if (MP.resolveRefCandidates(it.fileName, ref).some((p) => files.has(p) || paths.has(p))) continue;
+            const hit = await readRefBlob(it.fileName, ref);
+            if (hit) files.add(hit.path);
           }
+        } catch (_) {
+          failed.push(it.title);
         }
-        zip.file(it.fileName || `${slugify(it.title)}.md`, text);
       }
-      for (const rel of await listAssetNames()) {
+      for (const rel of files) {
         try {
           zip.file(rel, await readAssetBlob(rel));
-        } catch (_) {}
+        } catch (_) {
+          failed.push(rel);
+        }
       }
-      return zip.generateAsync({ type: "blob" });
+      return { blob: await zip.generateAsync({ type: "blob" }), failed };
     }
 
     async function exportLibrary() {
+      if (!(await settleCurrent())) return;
       setSaveStatus("打包整库…");
       try {
-        const blob = await buildLibraryZip();
+        const { blob, failed } = await buildLibraryZip();
         downloadBlob(blob, `markdown-library-${Date.now()}.zip`);
-        setSaveStatus("整库已导出");
-        toast("整库已导出");
+        if (failed.length) setErr(`有 ${failed.length} 个文件读不出来，没打进包里：${failed.slice(0, 5).join("、")}`);
+        toast(failed.length ? `已导出，但缺 ${failed.length} 个文件` : "整库已导出");
       } catch (err) {
         setErr(`导出库失败：${err.message || err}`);
+      } finally {
+        setSaveStatus("");
       }
     }
 
-    /** 整库导入：读取 ZIP，写入 .md 与 assets，合并索引 */
+    async function sameBytes(a, b) {
+      if (a.size !== b.size) return false;
+      const [x, y] = (await Promise.all([a.arrayBuffer(), b.arrayBuffer()])).map((buf) => new Uint8Array(buf));
+      return x.every((n, i) => n === y[i]);
+    }
+
+    /** 放资源：同路径已有且内容不同就换个名字，绝不覆盖别的文档正在用的图。返回实际路径 */
+    async function placeAsset(path, blob) {
+      const [, stem, ext = ""] = path.match(/^(.*?)(\.[^./]*)?$/);
+      for (let n = 1; ; n += 1) {
+        const name = n === 1 ? path : `${stem}-${n}${ext}`;
+        const cur = await readAssetBlob(name).catch(() => null);
+        if (cur && !(await sameBytes(cur, blob))) continue;
+        if (!cur && !(await writeAssetFile(name, blob))) throw new Error(`文件名不可用：${name}`);
+        return name;
+      }
+    }
+
+    /** 整库导入：读取 ZIP，合并文档、标签与资源；同名文档跳过，绝不覆盖现有内容 */
     async function importLibrary(file) {
       if (typeof window.JSZip !== "function") await ensureVendor("jszip");
       if (typeof window.JSZip !== "function") {
@@ -2882,94 +2989,129 @@
       }
       setSaveStatus("读取整库…");
       try {
-        const zip = await window.JSZip.loadAsync(file);
-        let indexJson = null;
-        if (zip.file(INDEX_FILE)) {
-          try {
-            indexJson = JSON.parse(await zip.file(INDEX_FILE).async("string"));
-          } catch (_) {
-            indexJson = null;
-          }
+        // Windows 自带压缩的中文文件名、记事本存的正文都可能是 GBK
+        const zip = await window.JSZip.loadAsync(file, { decodeFileName: (bytes) => MP.decodeTextSmart(Uint8Array.from(bytes)) });
+        let packed = null;
+        try {
+          packed = JSON.parse((await zip.file(INDEX_FILE)?.async("string")) || "null");
+        } catch (_) {
+          /* 索引坏了不影响导入正文，标签与排序从头来 */
         }
-        const byName = new Map();
-        if (indexJson && Array.isArray(indexJson.items)) {
-          for (const it of indexJson.items) if (it?.fileName) byName.set(it.fileName, it);
-        }
-        const seen = [];
+        const byName = new Map((packed?.items || []).filter((it) => it?.fileName).map((it) => [it.fileName, it]));
+        // 标签按名字合并：两边 id 不同但同名的是同一个标签
+        const tagId = new Map((packed?.tags || []).filter((t) => t?.id && t.name).map((t) => [t.id, ensureTag(t.name)]));
+        const docs = [];
+        const moved = new Map();
         for (const entry of Object.values(zip.files)) {
-          if (entry.dir) continue;
-          const name = entry.name;
-          if (name === INDEX_FILE) continue;
-          if (/^assets\//i.test(name)) {
-            await writeAssetFile(name, await entry.async("blob"));
-          } else if (/\.(md|markdown)$/i.test(name)) {
-            const text = await entry.async("string");
-            const idx = byName.get(name);
-            const it = idx
-              ? { ...idx, order: undefined }
-              : { id: uid(), fileName: name, title: name.replace(/\.[^.]+$/, "") };
-            await writeDocText(it, text);
-            seen.push(it);
+          const path = MP.joinRelPath("", entry.name);
+          const dirs = String(path || "").split("/").slice(0, -1);
+          if (entry.dir || !path || MP.baseOfPath(path) === INDEX_FILE || dirs.some((d) => MP.isMdmSkippedAssetDir(d))) continue;
+          if (/\.(md|markdown)$/i.test(path) && !dirs.some(isSkippedScanDir)) {
+            docs.push({ path, entry });
+            continue;
           }
+          const at = await placeAsset(path, await entry.async("blob"));
+          if (at !== path) moved.set(path, at);
         }
-        const known = new Set((state.index.items || []).map((x) => x.fileName));
-        if (indexJson && Array.isArray(indexJson.items)) {
-          for (const t of indexJson.tags || []) {
-            if (t?.id && !state.index.tags.find((x) => x.id === t.id)) state.index.tags.push(t);
+        let added = 0;
+        const skipped = [];
+        const lower = new Set([...docPaths()].map((p) => p.toLowerCase()));
+        for (const { path, entry } of docs) {
+          if (lower.has(path.toLowerCase()) || (state.mode === "dir" && (await docFileExists(path)))) {
+            skipped.push(path);
+            continue;
           }
-          ensureDefaultTagInIndex(state.index);
-          for (const it of indexJson.items) {
-            if (!it?.fileName || known.has(it.fileName)) continue;
-            state.index.items.push({ ...it, id: it.id || uid(), order: undefined });
-            known.add(it.fileName);
-          }
-        } else {
-          for (const it of seen) {
-            if (known.has(it.fileName)) continue;
-            state.index.items.push({ ...it, order: undefined });
-            known.add(it.fileName);
-          }
+          const text = MP.rewriteRefs(MP.decodeTextSmart(await entry.async("uint8array")), (raw) => {
+            const hit = moved.size && MP.resolveRefCandidates(path, raw).find((p) => moved.has(p));
+            return hit ? MP.encodeRefPath(MP.relativeRef(path, moved.get(hit))) : null;
+          }).text;
+          const fm = parseFrontMatter(text);
+          const old = byName.get(path) || {};
+          const title = old.title || fm.title || MP.baseOfPath(path).replace(/\.[^.]+$/, "");
+          const item = {
+            ...old,
+            id: old.id && !findItem(old.id) ? old.id : uid(),
+            fileName: path,
+            title,
+            titleSaved: title,
+            fmHead: fm.head || "",
+            tagIds: (old.tagIds ? old.tagIds.map((id) => tagId.get(id)) : (fm.tags || []).map((t) => ensureTag(t))).filter(Boolean),
+            order: undefined,
+            createdAt: old.createdAt || Date.now(),
+            updatedAt: old.updatedAt || Date.now(),
+            size: new Blob([fm.body]).size,
+            excerpt: squash(fm.body).slice(0, 160),
+          };
+          await writeDocText(item, text);
+          state.index.items.push(item);
+          added += 1;
         }
         normalizeOrders();
         await saveIndexToStorage();
         renderSidebar();
-        setSaveStatus("");
-        toast("整库已导入");
+        toast(`已导入 ${added} 篇${skipped.length ? `，同名跳过 ${skipped.length} 篇` : ""}`);
+        if (skipped.length && !added) {
+          setErr("ZIP 里的文档在库里都有同名的，已全部跳过；想用备份里的版本，请先把现有的改名或删除");
+        }
       } catch (err) {
         setErr(`导入库失败：${err.message || err}`);
+      } finally {
+        setSaveStatus("");
       }
     }
 
     // ---- 回收站（文件夹：.trash/ ；IDB：trash 存储） ----
+    /**
+     * 移入回收站，返回回收站条目 key；文件本来就不在则返回空串（只清索引）。
+     * 写不进回收站会抛错：调用方必须保留原条目，不能只把它从列表里抹掉。
+     */
     async function trashDoc(item) {
+      if (item.unsaved) return "";
+      const meta = {
+        fileName: item.fileName,
+        title: item.title,
+        tagIds: item.tagIds || [],
+        pinned: Boolean(item.pinned),
+        createdAt: item.createdAt,
+        histKey: item.histKey,
+        deletedAt: Date.now(),
+      };
       if (state.mode === "dir" && state.dirHandle) {
+        let file;
         try {
-          const trash = await state.dirHandle.getDirectoryHandle(".trash", { create: true });
-          const src = await resolveRelFileHandle(item.fileName);
-          const f = await src.getFile();
-          const safeBase = histDirKey(item.fileName) || String(item.fileName || "doc").replace(/[\\/]+/g, "__");
-          const name = `${Date.now().toString(36)}-${safeBase}`;
-          const dst = await trash.getFileHandle(name, { create: true });
-          const w = await dst.createWritable();
-          await w.write(f);
-          await w.close();
-          await removeRelFile(item.fileName);
-          return true;
-        } catch (_) {
-          return false;
+          file = await (await resolveRelFileHandle(item.fileName)).getFile();
+        } catch (err) {
+          if (err?.name === "NotFoundError") return "";
+          throw err;
         }
+        const trash = await state.dirHandle.getDirectoryHandle(".trash", { create: true });
+        const key = `${Date.now().toString(36)}-${histDirKey(item.fileName) || "doc.md"}`;
+        const w = await (await trash.getFileHandle(key, { create: true })).createWritable();
+        await w.write(file);
+        await w.close();
+        await removeRelFile(item.fileName);
+        // 原目录、标签、置顶记在索引里，恢复时放回原处
+        state.index.trash = { ...state.index.trash, [key]: meta };
+        return key;
       }
-      try {
-        const text = await readDocText(item).catch(() => "");
-        await idbSet("trash", item.id, {
-          fileName: item.fileName,
-          title: item.title,
-          text,
-          deletedAt: Date.now(),
-        });
-        await idbDel("docs", item.id);
-      } catch (_) {}
-      return false;
+      await idbSet("trash", item.id, { ...meta, text: await readDocText(item) });
+      await idbDel("docs", item.id);
+      return item.id;
+    }
+
+    async function readTrashText(key) {
+      if (state.mode !== "dir") return (await idbGet("trash", key))?.text || "";
+      const trash = await state.dirHandle.getDirectoryHandle(".trash");
+      return MP.decodeTextSmart(new Uint8Array(await (await (await trash.getFileHandle(key)).getFile()).arrayBuffer()));
+    }
+
+    async function removeTrashEntry(key) {
+      if (state.mode === "dir" && state.dirHandle) {
+        await (await state.dirHandle.getDirectoryHandle(".trash")).removeEntry(key);
+        delete state.index.trash?.[key];
+      } else {
+        await idbDel("trash", key);
+      }
     }
 
     async function listTrash() {
@@ -2978,7 +3120,14 @@
         try {
           const trash = await state.dirHandle.getDirectoryHandle(".trash");
           for await (const [name, handle] of trash.entries()) {
-            if (handle.kind === "file") out.push({ key: name, name });
+            if (handle.kind !== "file") continue;
+            const meta = state.index.trash?.[name];
+            out.push({
+              key: name,
+              title: meta?.title || name.replace(/^[0-9a-z]+-/, "").replace(/\.[^.]+$/, ""),
+              path: meta?.fileName || "",
+              at: meta?.deletedAt || parseInt(name.split("-")[0], 36) || 0,
+            });
           }
         } catch (_) {}
       } else {
@@ -2990,18 +3139,14 @@
             const c = req.result;
             if (c) {
               const v = c.value || {};
-              out.push({
-                key: String(c.key),
-                name: `${(Number(v.deletedAt) || 0).toString(36)}-${v.fileName || c.key}`,
-                title: v.title || "",
-              });
+              out.push({ key: String(c.key), title: v.title || v.fileName || String(c.key), path: "", at: Number(v.deletedAt) || 0 });
               c.continue();
             } else resolve();
           };
           req.onerror = () => resolve();
         });
       }
-      return out;
+      return out.sort((a, b) => b.at - a.at);
     }
 
     async function openTrash() {
@@ -3019,7 +3164,8 @@
         ? state.trashEntries
             .map(
               (t) =>
-                `<div class="mdm-row"><span class="mdm-row-name mono">${escapeHtml(t.key)}</span>` +
+                `<div class="mdm-row"><span class="mdm-row-name" title="${escapeHtml(t.path || t.key)}">${escapeHtml(t.title)}` +
+                `<span class="hint tight"> · ${escapeHtml([MP.dirOfPath(t.path), t.at ? new Date(t.at).toLocaleString() : ""].filter(Boolean).join(" · "))}</span></span>` +
                 `<span class="mdm-row-actions"><button type="button" class="ghost-btn" data-trash-restore="${escapeHtml(
                   t.key
                 )}">恢复</button>` +
@@ -3050,70 +3196,84 @@
       };
     }
 
-    async function restoreTrash(key) {
+    /** 旧版回收站没记原路径，只有「子目录__文件.md」：目录还在才放回去，否则放库根 */
+    async function guessTrashPath(key) {
+      const flat = key.replace(/^[0-9a-z]+-/, "");
+      const parts = flat.split("__");
+      try {
+        let dir = state.dirHandle;
+        for (const p of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(p);
+        return parts.join("/");
+      } catch (_) {
+        return flat;
+      }
+    }
+
+    async function restoreTrash(key, { quiet = false } = {}) {
       try {
         let text = "";
-        let orig = "";
-        let title = "";
+        let meta;
         if (state.mode === "dir" && state.dirHandle) {
-          const trash = await state.dirHandle.getDirectoryHandle(".trash");
-          const src = await trash.getFileHandle(key);
-          text = await (await src.getFile()).text();
-          orig = key.replace(/^[0-9a-z]+-/, "");
+          text = await readTrashText(key);
+          meta = state.index.trash?.[key] || { fileName: await guessTrashPath(key) };
         } else {
-          const rec = await idbGet("trash", key);
-          if (!rec) throw new Error("回收站记录不存在");
-          text = rec.text || "";
-          orig = rec.fileName || "restored.md";
-          title = rec.title || "";
+          meta = await idbGet("trash", key);
+          if (!meta) throw new Error("回收站记录不存在");
+          text = meta.text || "";
         }
+        const path = meta.fileName || "restored.md";
         const fm = parseFrontMatter(text);
+        const title = meta.title || fm.title || MP.baseOfPath(path).replace(/\.[^.]+$/, "");
+        const taken = docPaths().has(path) || (state.mode === "dir" && (await docFileExists(path)));
         const item = {
           id: uid(),
-          title: title || fm.title || orig.replace(/\.[^.]+$/, ""),
-          titleSaved: title || fm.title || orig.replace(/\.[^.]+$/, ""),
-            fileName: uniqueFileName(orig, ""),
-            tagIds: (fm.tags || []).map((t) => ensureTag(t)).filter(Boolean),
-          createdAt: Date.now(),
+          title,
+          titleSaved: title,
+          fileName: taken ? await freeFileName(title, null, dirPrefixOfFileName(path)) : path,
+          tagIds: meta.tagIds
+            ? meta.tagIds.filter((id) => state.index.tags.some((t) => t.id === id))
+            : (fm.tags || []).map((t) => ensureTag(t)).filter(Boolean),
+          pinned: Boolean(meta.pinned),
+          histKey: meta.histKey,
+          fmHead: fm.head || "",
+          createdAt: meta.createdAt || Date.now(),
           updatedAt: Date.now(),
           size: new Blob([fm.body]).size,
-          excerpt: fm.body.replace(/\s+/g, " ").trim().slice(0, 160),
+          excerpt: squash(fm.body).slice(0, 160),
         };
         await writeDocText(item, text);
         state.index.items.push(item);
         normalizeOrders();
+        await removeTrashEntry(key).catch(() => {}); // 正文已写回，回收站那份删不掉不算恢复失败
         await saveIndexToStorage();
-        if (state.mode === "dir" && state.dirHandle) {
-          const trash = await state.dirHandle.getDirectoryHandle(".trash");
-          await trash.removeEntry(key);
-        } else {
-          await idbDel("trash", key);
-        }
-        await openTrash();
         renderSidebar(); // 恢复后列表要立刻显示（之前只刷新了回收站弹框）
-        toast("已恢复");
+        if (quiet) return true;
+        await openTrash();
+        toast(`已恢复到 ${item.fileName}`);
+        return true;
       } catch (err) {
         setErr(`恢复失败：${err.message || err}`);
+        return false;
       }
     }
 
     async function purgeTrash(key) {
       try {
-        if (state.mode === "dir" && state.dirHandle) {
-          const trash = await state.dirHandle.getDirectoryHandle(".trash");
-          await trash.removeEntry(key);
-        } else {
-          await idbDel("trash", key);
-        }
+        await removeTrashEntry(key);
+        await saveIndexToStorage();
         await openTrash();
-      } catch (_) {}
+      } catch (err) {
+        setErr(`删除失败：${err.message || err}`);
+      }
     }
 
     async function restoreAllTrash() {
       const keys = state.trashEntries.map((t) => t.key);
       if (!keys.length) return;
-      for (const k of keys) await restoreTrash(k);
-      toast(`已恢复 ${keys.length} 篇`);
+      let n = 0;
+      for (const k of keys) if (await restoreTrash(k, { quiet: true })) n += 1;
+      await openTrash();
+      toast(`已恢复 ${n} 篇${n < keys.length ? `，${keys.length - n} 篇失败` : ""}`);
     }
 
     async function emptyTrash() {
@@ -3122,30 +3282,32 @@
         return;
       }
       if (!window.confirm(`清空回收站？将永久删除 ${state.trashEntries.length} 个文件，无法恢复。`)) return;
-      try {
-        if (state.mode === "dir" && state.dirHandle) {
-          const trash = await state.dirHandle.getDirectoryHandle(".trash");
-          for (const t of state.trashEntries) {
-            try {
-              await trash.removeEntry(t.key);
-            } catch (_) {}
-          }
-        } else {
-          for (const t of state.trashEntries) {
-            try {
-              await idbDel("trash", t.key);
-            } catch (_) {}
-          }
+      let failed = 0;
+      for (const t of state.trashEntries) {
+        try {
+          await removeTrashEntry(t.key);
+        } catch (_) {
+          failed += 1;
         }
-        await openTrash();
-        toast("回收站已清空");
-      } catch (_) {}
+      }
+      await saveIndexToStorage();
+      await openTrash();
+      toast(failed ? `${failed} 个文件没删掉（可能被占用）` : "回收站已清空");
     }
 
     // ---- 版本历史（文件夹：.history/ ；IDB：history 存储；各留最近 20） ----
     const SNAP_MIN_MS = 5 * 60 * 1000;
+    /** 历史目录名在首次使用时定下来，之后改名也不变，旧版本才找得到 */
+    function historyKey(item) {
+      if (!item.histKey) {
+        const key = histDirKey(item.fileName) || "doc";
+        const clash = state.index.items.some((x) => x !== item && x.histKey === key);
+        item.histKey = clash ? `${key}~${item.id}` : key;
+      }
+      return item.histKey;
+    }
     async function snapshotHistory(item) {
-      if (!state.mode) return;
+      if (!state.mode || item.unsaved) return;
       if (Date.now() - (state.lastSnap.get(item.id) || 0) < SNAP_MIN_MS) return;
       try {
         const cur = await readDocText(item);
@@ -3156,8 +3318,7 @@
         }
         if (state.mode === "dir" && state.dirHandle) {
           const root = await state.dirHandle.getDirectoryHandle(".history", { create: true });
-          const key = histDirKey(item.fileName) || "doc";
-          const dir = await root.getDirectoryHandle(key, { create: true });
+          const dir = await root.getDirectoryHandle(historyKey(item), { create: true });
           const fh = await dir.getFileHandle(`${Date.now()}.md`, { create: true });
           const w = await fh.createWritable();
           await w.write(cur);
@@ -3192,7 +3353,7 @@
       if (state.mode === "dir" && state.dirHandle) {
         try {
           const root = await state.dirHandle.getDirectoryHandle(".history");
-          const dir = await root.getDirectoryHandle(histDirKey(item.fileName) || "doc");
+          const dir = await root.getDirectoryHandle(historyKey(item));
           for await (const [n, h] of dir.entries()) {
             if (h.kind === "file") entries.push({ key: n, ts: Number(String(n).replace(/\.md$/, "")) || 0 });
           }
@@ -3260,18 +3421,21 @@
         let text = "";
         if (state.mode === "dir" && state.dirHandle) {
           const root = await state.dirHandle.getDirectoryHandle(".history");
-          const dir = await root.getDirectoryHandle(histDirKey(item.fileName) || "doc");
+          const dir = await root.getDirectoryHandle(historyKey(item));
           text = await (await (await dir.getFileHandle(key)).getFile()).text();
         } else {
           const rec = await idbGet("history", key);
           text = rec?.text || "";
         }
-        setEditorText(text);
+        // 历史存的是整份文件：头部不能当正文塞进编辑器，否则保存后会多出一段 front matter
+        setEditorText(editorBody(parseFrontMatter(text)));
+        state.lastSnap.delete(item.id); // 换下来的这版也留进历史，载错了还能换回来
         state.dirty = true;
         updateSaveBtn();
+        scheduleAutoSave();
         renderPreview();
         renderOutline();
-        toast("已载入历史版本（保存后生效）");
+        toast(state.autosave ? "已换回历史版本" : "已载入历史版本（保存后生效）");
       } catch (err) {
         setErr(`载入历史失败：${err.message || err}`);
       }
@@ -3293,6 +3457,7 @@
           for (const n of del) {
             try {
               await trash.removeEntry(n);
+              delete state.index.trash?.[n];
             } catch (_) {}
           }
         } catch (_) {}
@@ -3337,23 +3502,20 @@
     }
 
     async function checkLinks() {
-      const text = getEditorText();
-      const refs = collectReferencedAssets(text);
+      const refs = MP.collectRawRefs(getEditorText());
       if (!refs.length) {
         toast("链接检查：本篇无本地引用");
         return;
       }
-      let names = new Set();
-      try {
-        names = new Set(await listAssetNames());
-      } catch (_) {}
+      const docPath = currentDocPath();
       const missing = [];
-      for (const rel of refs) {
-        const n = rel.split("/").pop();
-        if (names.has(rel) || names.has(n) || findItemByFileName(rel)) continue;
-        missing.push(rel);
+      for (const ref of refs) {
+        const bare = ref.replace(/[?#].*$/, "");
+        const ok = /\.(md|markdown)$/i.test(bare) ? findDocByRef(docPath, bare) : await readRefBlob(docPath, bare);
+        if (!ok) missing.push(MP.decodeRef(bare));
       }
       if (!missing.length) {
+        setErr("");
         toast(`链接检查：${refs.length} 个本地引用全部有效`);
         return;
       }
@@ -3435,7 +3597,9 @@
 
     function bindEditorMedia() {
       const view = state.view;
-      if (!view) return;
+      // 每次切库都会走到这里：监听只绑一次，否则粘贴一张图会插入多份
+      if (!view || view.dom.dataset.mdmMedia) return;
+      view.dom.dataset.mdmMedia = "1";
       const dom = view.dom;
       dom.addEventListener(
         "paste",
@@ -3506,7 +3670,9 @@
                 await importFiles(files, { open: false, quiet: true });
                 const added = (state.index.items || []).filter((x) => !before.has(x.id));
                 if (added.length && state.view) {
-                  const links = added.map((it) => `[${it.title}](${it.fileName})`).join("\n");
+                  const links = added
+                    .map((it) => `[${it.title}](${MP.encodeRefPath(MP.relativeRef(currentDocPath(), it.fileName))})`)
+                    .join("\n");
                   state.view.dispatch(state.view.state.replaceSelection(`${links}\n`));
                 }
                 toast(added.length ? `已导入 ${added.length} 篇并插入引用` : "导入完成");
@@ -3530,7 +3696,7 @@
         let node = holder.firstChild;
         while (node && node.nodeType === 3 && !/\S/.test(node.nodeValue || "")) node = node.nextSibling;
         if (!node || node.nodeType !== 3) return;
-        const m = node.nodeValue.match(/^\[([ xX])\]\s+/);
+        const m = node.nodeValue.match(/^\[([ xX])\](?:\s+|$)/);
         if (!m) return;
         node.nodeValue = node.nodeValue.slice(m[0].length);
         const cb = document.createElement("input");
@@ -3717,16 +3883,15 @@
       items.forEach((el, i) => el.classList.toggle("is-active", i === active));
     }
 
-    /** 反向链接：哪些文档引用了当前文档（仅用已缓存正文，不阻塞） */
-    /** 引用集合缓存：反链渲染不再每次跑正则 */
+    /** 正文里的 .md 引用缓存：反链渲染不再每次跑正则；没有缓存正文的返回 null（不为反链读盘） */
     const refsCache = new Map();
     function refsOf(it) {
       if (refsCache.has(it.id)) return refsCache.get(it.id);
       const text = state.bodyCache.has(it.id) ? state.bodyCache.get(it.id) : state.persistedIdx.get(it.id);
       if (text == null) return null;
-      const set = new Set(collectReferencedAssets(text).map((r) => String(r).split("/").pop()));
-      refsCache.set(it.id, set);
-      return set;
+      const refs = MP.collectRawRefs(text).filter((r) => /\.(md|markdown)([?#]|$)/i.test(r));
+      refsCache.set(it.id, refs);
+      return refs;
     }
     let backlinksTimer = 0;
     function scheduleBacklinks() {
@@ -3742,14 +3907,13 @@
         box.innerHTML = "";
         return;
       }
-      const target = cur.fileName;
-      const hits = [];
-      for (const it of state.index.items || []) {
-        if (it.id === cur.id) continue;
-        const set = refsOf(it);
-        if (!set) continue;
-        if (set.has(target)) hits.push(it);
-      }
+      const paths = docPaths();
+      const base = MP.baseOfPath(cur.fileName);
+      const hits = (state.index.items || []).filter(
+        (it) =>
+          it.id !== cur.id &&
+          refsOf(it)?.some((r) => MP.decodeRef(r).includes(base) && MP.matchDocRef(it.fileName, r, paths) === cur.fileName)
+      );
       box.innerHTML = hits.length
         ? `<div class="mdm-group-title">反向链接 (${hits.length})</div>` +
           hits
@@ -3820,6 +3984,9 @@
       });
     })();
 
+    /** 编辑器里的正文：头部后面那行分隔空行由写盘时补，不显示成多出来的首行 */
+    const editorBody = (fm) => (fm.head ? fm.body.replace(/^\r?\n/, "") : fm.body);
+
     // ---- current doc ----
     /** 关闭自动保存时，切换文档前询问：保存 / 不保存 / 取消 */
     function askUnsavedModal() {
@@ -3846,51 +4013,92 @@
       });
     }
 
-    async function openDoc(id) {
-      // 自动保存开：切换前静默写入；关：询问保存 / 不保存 / 取消
-      if (state.dirty && findItem(state.currentId)) {
-        window.clearTimeout(state.autoSaveTimer);
-        if (state.autosave) {
-          try { await saveCurrent({ silent: true }); } catch (_) {}
-        } else {
-          const choice = await askUnsavedModal();
-          if (choice === "cancel") return;
-          if (choice === "save") {
-            try { await saveCurrent({ silent: true }); } catch (_) {}
-          }
+    /**
+     * 离开当前文档前把改动写完；返回 false 表示不能离开（用户取消，或外部冲突 / 写入失败还没处理）。
+     */
+    async function settleCurrent() {
+      if (!state.dirty || !findItem(state.currentId)) return true;
+      window.clearTimeout(state.autoSaveTimer);
+      if (!state.autosave) {
+        const choice = await askUnsavedModal();
+        if (choice === "cancel") return false;
+        if (choice === "discard") {
+          const item = findItem(state.currentId);
+          item.title = item.titleSaved || item.title; // 标题框是边打边改的，放弃时一起退回
+          state.dirty = false;
+          renderSidebar();
+          return true;
         }
       }
+      await saveCurrent({ silent: true });
+      if (state.dirty) toast("当前文档还没保存成功，请先处理上方提示再切换");
+      return !state.dirty;
+    }
+
+    /** 空库自动给的白纸：没动过就丢掉，不往用户文件夹里写空文件 */
+    function dropBlankDraft() {
+      const cur = findItem(state.currentId);
+      if (!cur?.unsaved || state.dirty) return;
+      state.index.items = state.index.items.filter((x) => x !== cur);
+      state.currentId = "";
+      renderSidebar();
+    }
+
+    let openSeq = 0;
+    /**
+     * 打开一篇：先读出正文，再一次性切过去。
+     * 先切 id 后读盘的话，读得慢或读不出时编辑器里还是上一篇的字，一保存就写进了这一篇。
+     */
+    async function openDoc(id) {
+      if (!state.connected && !(await reconnectDir())) return;
+      if (!(await settleCurrent())) return;
       const item = findItem(id);
       if (!item) return;
+      const seq = ++openSeq;
+      const isStale = () => seq !== openSeq || findItem(id) !== item; // 又点了别篇 / 已删 / 已换库
+      const slow = window.setTimeout(() => setSaveStatus("正在打开…"), 300);
+      let text = "";
+      let missing = false;
+      try {
+        // 还没写过盘的新文档：没有文件可读，给空白编辑器
+        if (!item.unsaved) text = await readDocText(item, { load: true });
+      } catch (err) {
+        missing = err?.name === "NotFoundError";
+        if (!missing) {
+          if (!isStale()) setErr(`「${item.title}」读取失败：${err.message || err}`);
+          return;
+        }
+      } finally {
+        window.clearTimeout(slow);
+        if (els.saveStatus?.textContent === "正在打开…") setSaveStatus("");
+      }
+      if (isStale()) return;
+      if (state.dirty) {
+        // 读盘期间又接着写了：同一篇就别换掉，别的篇先存好
+        if (id === state.currentId || !(await settleCurrent()) || isStale()) return;
+      }
+      if (id !== state.currentId) dropBlankDraft();
       setErr("");
+      if (els.conflict) els.conflict.hidden = true;
+      const fm = parseFrontMatter(text);
+      item.fmHead = fm.head || "";
       state.currentId = id;
       state.dirty = false;
       try {
         state.recentIds = [id, ...state.recentIds.filter((x) => x !== id)].slice(0, 30);
         localStorage.setItem("devtools-mdm-recent", JSON.stringify(state.recentIds));
       } catch (_) {}
-      updateSaveBtn();
       if (els.title) els.title.value = item.title || "";
-      try {
-        const text = await readDocText(item);
-        const fm = parseFrontMatter(text);
-        item.fmHead = fm.head || "";
-        setEditorText(fm.body);
-        renderPreview();
-        renderOutline();
-        renderBacklinks();
-      } catch (err) {
-        const msg = String(err?.message || err);
-        if (/could not be found|NotFound|not found|找不到|不存在/i.test(msg)) {
-          // 索引里的文件缺失（被移动/删除/换目录）：按空文档打开，保存会重新创建
-          setEditorText("");
-          renderPreview();
-          renderOutline();
-          setErr(`「${item.title}」的 .md 文件不存在（可能被移动或删除）。已按空文档打开，保存会重新创建。`);
-        } else {
-          setErr(`读取失败：${msg}`);
-        }
-      }
+      setEditorText(editorBody(fm));
+      refsCache.delete(id);
+      if (missing) {
+        // 索引里的文件缺失（被移动/删除/换目录）：按空文档打开，保存会重新创建
+        setErr(`「${item.title}」的 .md 文件不存在（可能被移动或删除）。已按空文档打开，保存会重新创建。`);
+      } else state.bodyCache.set(id, fm.body);
+      updateSaveBtn();
+      renderPreview();
+      renderOutline();
+      renderBacklinks();
       els.empty && (els.empty.hidden = true);
       // 只更新选中态，别整表重建：否则单击会把列表 DOM 换掉，双击事件凑不起来（无法双击改名）
       updateItemClasses();
@@ -3898,7 +4106,18 @@
       closeSideDrawer();
     }
 
-    function newDoc() {
+    /** 从正文链接打开；带 #标题 的打开后定位过去 */
+    async function openLinkedDoc(id, ref) {
+      await openDoc(id);
+      const hash = String(ref || "").split("#")[1];
+      if (hash && state.currentId === id) F.findHeading(els.preview, hash)?.scrollIntoView({ block: "start" });
+    }
+
+    /** @param {{ auto?: boolean }} [opts] auto：空库自动给的白纸，没动过就不算未保存 */
+    async function newDoc({ auto = false } = {}) {
+      if (!(await settleCurrent())) return;
+      openSeq += 1; // 还在读盘的「打开」作废，别等会儿把新稿顶掉
+      dropBlankDraft();
       const item = {
         id: uid(),
         title: "未命名",
@@ -3909,12 +4128,13 @@
         updatedAt: Date.now(),
         size: 0,
         excerpt: "",
+        unsaved: true,
       };
       item.fileName = uniqueFileName(item.title, item.id);
       state.index.items.unshift(item);
       normalizeOrders();
       state.currentId = item.id;
-      state.dirty = true;
+      state.dirty = !auto;
       if (els.title) els.title.value = item.title;
       setEditorText("");
       renderPreview();
@@ -3946,7 +4166,7 @@
         await openDoc(all[0].id);
         return;
       }
-      newDoc();
+      await newDoc({ auto: true });
     }
 
     function setSaveStatus(text) {
@@ -3957,7 +4177,7 @@
     async function checkExternalChange() {
       if (state.mode !== "dir" || !state.dirHandle || !state.currentId) return;
       const item = findItem(state.currentId);
-      if (!item || !item.fileName) return;
+      if (!item || !item.fileName || item.unsaved) return;
       try {
         const fh = await resolveRelFileHandle(item.fileName);
         const f = await fh.getFile();
@@ -3967,11 +4187,12 @@
           showConflict(item);
           return;
         }
-        const text = await f.text();
+        const text = MP.decodeTextSmart(new Uint8Array(await f.arrayBuffer()));
+        if (state.dirty || state.currentId !== item.id) return; // 读盘期间用户动了手，下一轮再比
         const fm = parseFrontMatter(text);
         item.fmHead = fm.head || "";
         item.fileMtime = mt;
-        setEditorText(fm.body);
+        setEditorText(editorBody(fm));
         state.bodyCache.set(item.id, fm.body);
         renderPreview();
         renderOutline();
@@ -4000,10 +4221,14 @@
       state.watchTimer = window.setInterval(() => void checkExternalChange(), 60000);
       if (watchBound) return;
       watchBound = true;
+      const onBack = () => {
+        bodiesSuspect = true;
+        void checkExternalChange();
+      };
       document.addEventListener("visibilitychange", () => {
-        if (document.visibilityState === "visible") void checkExternalChange();
+        if (document.visibilityState === "visible") onBack();
       });
-      window.addEventListener("focus", () => void checkExternalChange());
+      window.addEventListener("focus", onBack);
     }
 
     function showConflict(item) {
@@ -4013,24 +4238,34 @@
       setSaveStatus("检测到外部修改，已暂停保存");
     }
 
-    let savingNow = false;
-    let saveQueued = false;
-    /** 防并发：保存进行中再触发就排队，结束后补存一次（避免并发写导致冲突误判/漏存） */
-    async function saveCurrent(opts = {}) {
-      if (savingNow) {
-        saveQueued = true;
-        return;
+    let saveRunning = null;
+    let savePending = null;
+    /** 防并发：保存进行中再触发就排一次队；返回的 Promise 一定等到「含最新改动」的那次写完 */
+    function saveCurrent(opts = {}) {
+      if (!saveRunning) {
+        saveRunning = saveCurrentInner(opts).finally(() => {
+          saveRunning = null;
+        });
+        return saveRunning;
       }
-      savingNow = true;
-      try {
-        await saveCurrentInner(opts);
-      } finally {
-        savingNow = false;
-        if (saveQueued) {
-          saveQueued = false;
-          void saveCurrent({ silent: true });
-        }
+      if (!savePending) {
+        savePending = saveRunning.catch(() => {}).then(() => {
+          savePending = null;
+          return state.dirty ? saveCurrent(opts) : undefined;
+        });
       }
+      return savePending;
+    }
+
+    /**
+     * 改名 / 改标签会直接重写文件。动的是当前这篇时，先等保存写完，再吸收外部改动，
+     * 否则编辑器里的旧正文之后一保存就把外部刚改的内容盖掉。有冲突返回 false，留给用户先处理。
+     */
+    async function settleForRewrite(item) {
+      if (item.id !== state.currentId || item.unsaved) return true;
+      await (savePending || saveRunning)?.catch(() => {});
+      await checkExternalChange();
+      return !els.conflict || els.conflict.hidden;
     }
 
     async function saveCurrentInner(opts = {}) {
@@ -4039,60 +4274,78 @@
       if (!item) return;
       const text = getEditorText();
       const title = String(els.title?.value || item.title || "未命名").trim() || "未命名";
-      item.title = title;
-      // 标题变化 → 文件名跟随（用 titleSaved 记录上次写盘时的标题）
-      if (item.titleSaved !== title) {
-        const oldName = item.fileName;
-        item.fileName = uniqueFileName(title, item.id, { dirPrefix: dirPrefixOfFileName(oldName) });
-        if (oldName && oldName !== item.fileName) {
-          try { await removeDocFile({ ...item, fileName: oldName }); } catch (_) {}
-        }
-        item.titleSaved = title;
-      }
-      item.updatedAt = Date.now();
-      item.size = new Blob([text]).size;
-      item.excerpt = text.replace(/\s+/g, " ").trim().slice(0, 160);
-      // 版本快照（节流：每 5 分钟最多一次）
-      await snapshotHistory(item);
-      // 冲突检测：文件被外部改过 → 暂停本次保存并提示（不静默覆盖）
+      const oldName = item.fileName;
+      const isNew = Boolean(item.unsaved);
+      // 冲突检测要赶在改名、写入之前：文件被外部改过 → 暂停本次保存并提示（不静默覆盖）
       // 自己刚写过（3 秒内）不算外部改动，避免误判导致「偶发没保存成功」
       const selfWriteRecent = item.selfWriteAt && Date.now() - item.selfWriteAt < 3000;
-      if (!selfWriteRecent && state.mode === "dir" && state.dirHandle && item.fileMtime) {
+      if (!isNew && !selfWriteRecent && state.mode === "dir" && state.dirHandle && item.fileMtime) {
         try {
-          const cur = await (await resolveRelFileHandle(item.fileName)).getFile();
+          const cur = await (await resolveRelFileHandle(oldName)).getFile();
           if (cur.lastModified && Math.abs(cur.lastModified - item.fileMtime) > 1500) {
             showConflict(item);
             return;
           }
         } catch (_) {}
       }
-      // 写回 front-matter（标题/分类/标签），正文为编辑器内容
-      const full = buildFrontMatterBlock(item, text);
+      // 版本快照（节流：每 5 分钟最多一次）：读的是磁盘旧版，也要在写入前
+      await snapshotHistory(item);
       try {
-        await writeDocText(item, full);
+        // 标题变化 → 文件名跟随（用 titleSaved 记录上次写盘时的标题）
+        const nextName =
+          isNew || item.titleSaved !== title ? await freeFileName(title, item, dirPrefixOfFileName(oldName)) : oldName;
+        item.title = title;
+        const full = buildFrontMatterBlock(item, text);
+        await writeRenamedDoc(item, nextName, full);
+        item.titleSaved = title;
+        item.updatedAt = Date.now();
+        item.size = new Blob([text]).size;
+        item.excerpt = squash(text).slice(0, 160);
         await saveIndexToStorage();
         state.bodyCache.set(item.id, text);
         state.persistedIdx.delete(item.id);
         refsCache.delete(item.id);
         scheduleBacklinks();
         try { mdmChannel?.postMessage({ type: "saved", mode: state.mode }); } catch (_) {}
-        state.dirty = false;
+        if (state.currentId === item.id) {
+          // 写盘那几十毫秒里可能又敲了字：不能一律标成已保存，否则最后几个字永远不会落盘
+          state.dirty = getEditorText() !== text || (String(els.title?.value || "").trim() || "未命名") !== title;
+          if (state.dirty) scheduleAutoSave();
+        }
         updateSaveBtn();
         // 阅读页若正打开此文：跟盘/跟保存
         pushMdReadLive(item, full);
         // 细粒度更新：只改当前行；按修改时间排序时顺序会变，才整表重建
         if (state.sort === "updated") renderSidebar();
         else if (!updateItemRow(item)) renderSidebar();
+        const refs = !isNew && nextName !== oldName ? await updateIncomingRefs(oldName, nextName) : 0;
+        if (refs) await saveIndexToStorage();
         if (silent) {
           setSaveStatus(`已自动保存 ${new Date().toLocaleTimeString()}`);
+          if (refs) toast(`标题改了，已更新 ${refs} 篇文档中的引用`);
         } else {
           setSaveStatus("已保存");
-          toast("已保存");
+          toast(refs ? `已保存，并更新 ${refs} 篇文档中的引用` : "已保存");
         }
       } catch (err) {
         setErr(`保存失败：${err.message || err}`);
       }
     }
+
+    /** 真有没落盘的内容（自动给的白纸、刚点「新建」还没写字的不算） */
+    function hasUnsavedEdits() {
+      const item = findItem(state.currentId);
+      if (!item || !state.dirty) return false;
+      return !item.unsaved || Boolean(getEditorText().trim()) || item.title !== "未命名";
+    }
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden" && state.autosave && hasUnsavedEdits()) void saveCurrent({ silent: true });
+    });
+    window.addEventListener("beforeunload", (e) => {
+      if (!hasUnsavedEdits()) return;
+      e.preventDefault();
+      e.returnValue = "";
+    });
 
     // ---- 自动保存（停止输入后 ~1.8s） ----
     const AUTO_SAVE_MS = 1800;
@@ -4104,35 +4357,47 @@
       }, AUTO_SAVE_MS);
     }
 
-    async function deleteItemById(item) {
-      if (!item) return;
-      if (!window.confirm(`删除「${item.title}」？（会移入回收站，可恢复）`)) return;
-      let raw = "";
-      if (item.id === state.currentId && state.dirty && state.view) {
-        raw = getEditorText();
-      } else {
-        try {
-          raw = await readDocText(item);
-        } catch (_) {}
+    /** 移入回收站并从索引摘掉；返回可撤销的记录。写回收站失败时抛错，条目与文件都原样保留 */
+    async function removeItemToTrash(item) {
+      const isCur = item.id === state.currentId;
+      if (isCur) {
+        // 正在写盘就等它写完，否则文件刚移走又被写回来
+        window.clearTimeout(state.autoSaveTimer);
+        await (savePending || saveRunning)?.catch(() => {});
       }
-      try {
-        await trashDoc(item);
-      } catch (_) {}
-      state.lastDeleted = [{ item: { ...item }, raw }];
+      let raw = "";
+      if (!item.unsaved) raw = await readDocText(item).catch(() => "");
+      if (isCur && state.dirty) raw = buildFrontMatterBlock(item, getEditorText());
+      const trashKey = await trashDoc(item);
       state.index.items = state.index.items.filter((x) => x.id !== item.id);
       state.bodyCache.delete(item.id);
       state.persistedIdx.delete(item.id);
-      if (state.search.trim()) scheduleSearch();
-      normalizeOrders();
-      if (state.currentId === item.id) {
+      refsCache.delete(item.id);
+      state.selected.delete(item.id);
+      if (isCur) {
         state.currentId = "";
         state.dirty = false;
         setEditorText("");
         if (els.title) els.title.value = "";
         renderPreview();
         renderOutline();
+        renderBacklinks();
         els.empty && (els.empty.hidden = false);
       }
+      return { item: { ...item }, raw, trashKey };
+    }
+
+    async function deleteItemById(item) {
+      if (!item) return;
+      if (!window.confirm(`删除「${item.title}」？（会移入回收站，可恢复）`)) return;
+      try {
+        state.lastDeleted = [await removeItemToTrash(item)];
+      } catch (err) {
+        setErr(`删除失败，文件还在原处：${err.message || err}`);
+        return;
+      }
+      if (state.search.trim()) scheduleSearch();
+      normalizeOrders();
       renderSidebar();
       updateSaveBtn();
       await saveIndexToStorage();
@@ -4147,8 +4412,13 @@
       let n = 0;
       for (const rec of list) {
         try {
-          await writeDocText(rec.item, rec.raw);
-          state.index.items.push(rec.item);
+          const back = rec.item;
+          if (docPaths().has(back.fileName) || (state.mode === "dir" && (await docFileExists(back.fileName)))) {
+            back.fileName = await freeFileName(back.title, null, dirPrefixOfFileName(back.fileName));
+          }
+          await writeDocText(back, rec.raw);
+          state.index.items.push(back);
+          if (rec.trashKey) await removeTrashEntry(rec.trashKey).catch(() => {});
           n += 1;
         } catch (_) {}
       }
@@ -4684,20 +4954,24 @@
 
     async function duplicateItem(item) {
       try {
-        const text = await readDocText(item).catch(() => "");
+        const cur = item.id === state.currentId ? getEditorText() : null;
+        const fm = parseFrontMatter(item.unsaved ? "" : await readDocText(item));
         const title = `${item.title}（副本）`;
         const copy = {
           ...item,
           id: uid(),
           title,
           titleSaved: title,
-          fileName: uniqueFileName(title, ""),
+          // 放在原文旁边，相对图片才还能显示
+          fileName: await freeFileName(title, null, dirPrefixOfFileName(item.fileName)),
           fileMtime: 0,
+          histKey: undefined,
+          pinned: false,
           order: undefined,
           createdAt: Date.now(),
           updatedAt: Date.now(),
         };
-        await writeDocText(copy, text);
+        await writeDocText(copy, buildFrontMatterBlock({ ...copy, fmHead: fm.head }, cur ?? fm.body));
         state.index.items.push(copy);
         normalizeOrders();
         await saveIndexToStorage();
@@ -4708,6 +4982,24 @@
       }
     }
 
+    /** 改标题并让文件名跟随；返回 [旧路径, 新路径]。读不到原文就抛错，绝不拿空文覆盖 */
+    async function retitleDoc(item, title) {
+      const oldName = item.fileName;
+      if (item.unsaved) {
+        item.title = title;
+        return [oldName, oldName];
+      }
+      if (!(await settleForRewrite(item))) throw new Error("文件刚被外部修改，请先处理上方提示");
+      const raw = await readDocText(item);
+      const fm = parseFrontMatter(raw);
+      const nextName = await freeFileName(title, item, dirPrefixOfFileName(oldName));
+      await writeRenamedDoc(item, nextName, fm.head ? buildFrontMatterBlock({ ...item, title, fmHead: fm.head }, fm.body) : raw);
+      item.title = title;
+      item.titleSaved = title;
+      item.updatedAt = Date.now();
+      return [oldName, nextName];
+    }
+
     async function renameItem(item, newTitle) {
       if (!item) return;
       const title = String(newTitle || "").trim() || "未命名";
@@ -4715,23 +5007,24 @@
         renderSidebar();
         return;
       }
-      const oldName = item.fileName;
-      item.title = title;
-      item.fileName = uniqueFileName(title, item.id, { dirPrefix: dirPrefixOfFileName(oldName) });
-      item.titleSaved = title;
-      item.updatedAt = Date.now();
       let refs = 0;
       try {
-        if (oldName && oldName !== item.fileName) {
-          const text = await readDocText({ ...item, fileName: oldName }).catch(() => "");
-          await writeDocText(item, text);
-          await removeDocFile({ ...item, fileName: oldName });
-          refs = await updateIncomingRefs(oldName, item.fileName);
+        const [oldName, nextName] = await retitleDoc(item, title);
+        if (state.currentId === item.id && els.title) els.title.value = title;
+        if (item.unsaved) {
+          state.dirty = true;
+          updateSaveBtn();
+          scheduleAutoSave();
+        } else {
+          refs = await updateIncomingRefs(oldName, nextName);
+          await saveIndexToStorage();
         }
-      } catch (_) {}
-      await saveIndexToStorage();
+      } catch (err) {
+        setErr(`重命名失败：${err.message || err}`);
+        renderSidebar();
+        return;
+      }
       renderSidebar();
-      if (state.currentId === item.id && els.title) els.title.value = title;
       toast(refs ? `已重命名，并更新 ${refs} 篇文档中的引用` : "已重命名");
     }
 
@@ -4855,6 +5148,9 @@
         id: item?.id || "",
         fileName: item?.fileName || "",
         fileMtime: Number(item?.fileMtime) || 0,
+        mode: state.mode,
+        // 编辑器里有未落盘的改动：阅读页以这份为准，否则以库里全文为准
+        dirty: item?.id === state.currentId && state.dirty,
         text: body,
         title:
           item.title ||
@@ -4875,13 +5171,11 @@
     function pushMdReadLive(item, rawText) {
       if (!item?.id) return;
       const LIVE_KEY = "devtools-mdread-live";
-      const fm = parseFrontMatter(String(rawText ?? ""));
-      const body = fm.body != null ? String(fm.body) : String(rawText ?? "");
       const payload = JSON.stringify({
         id: item.id,
         fileName: item.fileName || "",
         fileMtime: Number(item.fileMtime) || Date.now(),
-        text: body,
+        text: String(rawText ?? ""),
         title:
           item.title ||
           String(item.fileName || "").replace(/\.(md|markdown|txt)$/i, "") ||
@@ -4983,8 +5277,13 @@
         const exp = e.target.closest?.("[data-ctx-export]");
         if (exp) {
           closeListCtx();
-          const text = await readDocText(item).catch(() => "");
-          await exportCurrent(exp.dataset.ctxExport, { item, text });
+          // 当前这篇以编辑器里的为准（可能还没存过盘）；别篇读不出就说原因，不导出空文件
+          if (item.id === state.currentId) return void exportCurrent(exp.dataset.ctxExport);
+          try {
+            await exportCurrent(exp.dataset.ctxExport, { item, text: await readDocText(item) });
+          } catch (err) {
+            setErr(`导出失败：${err.message || err}`);
+          }
           return;
         }
         const b = e.target.closest?.("[data-ctx]");
@@ -5070,6 +5369,11 @@
         if (e.data?.type === "saved" && state.mode && e.data.mode === state.mode) {
           setSaveStatus("⚠ 另一个标签页也在用同一存储，注意冲突");
         }
+        // 本地存储模式没有文件时间可比：阅读页勾了任务，直接重载这篇
+        if (e.data?.type === "doc-updated" && state.mode === "idb") {
+          state.bodyCache.delete(e.data.id);
+          if (e.data.id === state.currentId && !state.dirty) void openDoc(state.currentId);
+        }
       };
     } catch (_) {}
 
@@ -5085,6 +5389,18 @@
       } catch (_) {}
     }
 
+    /** 当前文档有未写完的改动时交给保存流程一起写：两路同时写一个文件，后写完的旧正文会盖掉新正文 */
+    async function writeTagsToDoc(item) {
+      if (item.unsaved) return;
+      if (item.id !== state.currentId || (!state.dirty && !saveRunning)) {
+        if (await settleForRewrite(item)) await syncTagToFile(item);
+        return;
+      }
+      state.dirty = true;
+      updateSaveBtn();
+      if (state.autosave) await saveCurrent({ silent: true });
+    }
+
     function addTag(name) {
       const item = findItem(state.currentId);
       if (!item) return;
@@ -5096,7 +5412,7 @@
       if (item.tagIds.includes(id)) return;
       item.tagIds.push(id);
       persistIndexSoon();
-      void syncTagToFile(item);
+      void writeTagsToDoc(item);
       renderSidebar();
       renderMeta();
     }
@@ -5108,7 +5424,7 @@
       item.tagIds = (item.tagIds || []).filter((x) => x !== id);
       if (item.tagIds.length === before) return;
       persistIndexSoon();
-      void syncTagToFile(item);
+      void writeTagsToDoc(item);
       renderSidebar();
       renderMeta();
     }
@@ -5649,11 +5965,17 @@
         return { ok: 0, fail: 0, lastImported: "" };
       }
       const all = [...(files || [])];
-      const skipImportRel = (f) => {
-        const rel = String(f?.webkitRelativePath || f?.__relPath || f?.name || "").replace(/\\/g, "/");
-        return MP.shouldSkipImportRelPath ? MP.shouldSkipImportRelPath(rel) : false;
-      };
-      const list = all.filter((f) => isImportableDoc(f) && !skipImportRel(f));
+      const relOf = (f) => String(f?.webkitRelativePath || f?.__relPath || f?.name || "").replace(/\\/g, "/");
+      const list = all.filter((f) => isImportableDoc(f) && !MP.shouldSkipImportRelPath(relOf(f)));
+      // 选整个文件夹时，被正文引用的图片只当图片，不再各自转成一篇文档
+      if (all.some((f) => relOf(f).includes("/"))) {
+        const isImage = (f) => /\.(png|jpe?g|webp|gif|tiff?|bmp|jp2)$/i.test(f.name || "");
+        const cited = new Set();
+        for (const f of list.filter((x) => /\.(md|markdown)$/i.test(x.name || ""))) {
+          for (const ref of MP.collectRawRefs(await readTextSmart(f))) MP.resolveRefCandidates(relOf(f), ref).forEach((p) => cited.add(p));
+        }
+        for (let i = list.length - 1; i >= 0; i -= 1) if (isImage(list[i]) && cited.has(relOf(list[i]))) list.splice(i, 1);
+      }
       if (!list.length) {
         if (!quiet) toast(`没有可导入的文档（支持 ${IMPORT_HINT}）`);
         return { ok: 0, fail: 0, lastImported: "" };
@@ -5661,8 +5983,8 @@
 
       const assetMap = new Map();
       for (const f of all) {
-        const rel = String(f.webkitRelativePath || f.__relPath || f.name || "").replace(/\\/g, "/");
-        if (!rel || skipImportRel(f)) continue;
+        const rel = relOf(f);
+        if (!rel || MP.shouldSkipImportAsset(rel)) continue;
         if (!assetMap.has(rel)) assetMap.set(rel, f);
         const base = rel.split("/").pop();
         if (base && !assetMap.has(base)) assetMap.set(base, f);
@@ -5672,6 +5994,8 @@
       let imgN = 0;
       let lastImported = "";
       const failMsgs = [];
+      /** 原相对路径 → 新文档：全部入库后把文档之间的链接改对 */
+      const imported = new Map();
 
       // 串行队列：MinerU/Docling OCR 吃内存与 GPU/CPU，并发易打爆；单文件失败不影响其它
       let prog = openImportProgress(list.length);
@@ -5692,9 +6016,8 @@
           "未命名";
         const body = checked ? checked.body : parseFrontMatter(text).body;
         const fmHead = checked ? checked.head : parseFrontMatter(text).head || "";
-        const relPath = String(f.webkitRelativePath || f.__relPath || f.name || "").replace(/\\/g, "/");
-        const baseDir = relPath.split("/").slice(0, -1).join("/");
-        const res = await importDocImages(body, baseDir, assetMap);
+        const relPath = relOf(f);
+        const res = await importDocImages(body, relPath, assetMap);
         imgN += res.imported;
         // 导入文件夹：用根文件夹名自动打标签（单文件导入无相对路径则不加）
         const folderTagName =
@@ -5710,7 +6033,7 @@
           id: uid(),
           title,
           titleSaved: title,
-          fileName: uniqueFileName(title, ""),
+          fileName: await freeFileName(title, null),
           tagIds,
           createdAt: Date.now(),
           updatedAt: Date.now(),
@@ -5720,6 +6043,7 @@
         item.fmHead = fmHead;
         await writeDocText(item, buildFrontMatterBlock(item, res.text));
         state.index.items.push(item);
+        imported.set(relPath, item);
         n += 1;
         lastImported = item.id;
         prog?.log(note ? `✓ ${f.name}（${note}）` : `✓ ${f.name}`, "ok");
@@ -5919,6 +6243,17 @@
         prog.close();
       }
 
+      // 文档入库后文件名跟标题走，互相之间的链接要跟着改
+      for (const [relPath, item] of imported) {
+        const fm = parseFrontMatter(await readDocText(item));
+        const next = MP.rewriteRefs(fm.body, (raw) => {
+          const target = MP.resolveRefCandidates(relPath, raw).map((p) => imported.get(p)).find(Boolean);
+          if (!target) return null;
+          return MP.encodeRefPath(MP.relativeRef(item.fileName, target.fileName)) + (raw.match(/[?#].*$/)?.[0] || "");
+        });
+        if (next.count) await writeDocText(item, buildFrontMatterBlock({ ...item, fmHead: fm.head }, next.text));
+      }
+
       normalizeOrders();
       await saveIndexToStorage();
       renderSidebar();
@@ -5933,47 +6268,32 @@
       return { ok: n, fail: failMsgs.length, lastImported, failMsgs, imgN };
     }
 
-    /** 把 .md 引用的本地资源（图/视频/音频/附件）一并写入目标文件夹（保留相对路径） */
-    async function importDocImages(body, baseDir, assetMap) {
-      if (!state.mode || !assetMap.size) return { text: body, imported: 0 };
+    /**
+     * 把正文引用的本地资源（图/视频/音频/附件）一并放进库。
+     * 尽量保留原相对路径；用了 ../ 或与库里别的图同名时改放新位置，并改写正文引用。
+     * @param {string} relPath 该文档在所选文件夹里的路径
+     */
+    async function importDocImages(body, relPath, assetMap) {
       const text = String(body || "");
-      const sanitize = (v) =>
-        typeof MP.sanitizeRelPath === "function"
-          ? MP.sanitizeRelPath(v)
-          : (() => {
-              const s = String(v || "")
-                .replace(/\\/g, "/")
-                .replace(/^\.\//, "")
-                .replace(/^\/+/, "");
-              if (!s || s.split("/").includes("..")) return null;
-              return s;
-            })();
-      // collectRefs 已 sanitize；再过一遍防御
-      const collected = (typeof MP.collectRefs === "function" ? MP.collectRefs(text) : [])
-        .map(sanitize)
-        .filter(Boolean);
-      const tasks = [];
-      for (const safe of collected) {
-        const cands = [];
-        if (baseDir) cands.push(`${baseDir}/${safe}`);
-        cands.push(safe, safe.split("/").pop());
-        let file = null;
-        for (const c of cands) {
-          if (c && assetMap.has(c)) {
-            file = assetMap.get(c);
-            break;
-          }
-        }
+      if (!state.mode || !assetMap.size) return { text, imported: 0 };
+      const placed = new Map();
+      let imported = 0;
+      for (const raw of MP.collectRawRefs(text)) {
+        const bare = MP.decodeRef(raw.replace(/[?#].*$/, ""));
+        if (/\.(md|markdown)$/i.test(bare)) continue; // 文档互链另行处理，别当附件再写一份
+        const base = MP.baseOfPath(bare);
+        const file = [...MP.resolveRefCandidates(relPath, raw), base].map((p) => assetMap.get(p)).find(Boolean);
         if (!file) continue;
-        tasks.push(
-          writeAssetFile(safe, file).catch((err) => {
-            console.warn("[mdm] 资源写入跳过", safe, err?.message || err);
-            return false;
-          })
-        );
+        const want = MP.sanitizeRelPath(bare) || `assets/${slugify(base.replace(/\.[^.]+$/, ""), "file")}${(base.match(/\.[^.]+$/) || [""])[0]}`;
+        try {
+          const at = await placeAsset(want, file);
+          imported += 1;
+          if (at !== MP.joinRelPath("", bare)) placed.set(raw, MP.encodeRefPath(at));
+        } catch (err) {
+          console.warn("[mdm] 资源写入跳过", want, err?.message || err);
+        }
       }
-      const results = await Promise.all(tasks);
-      return { text, imported: results.filter(Boolean).length };
+      return { text: placed.size ? MP.rewriteRefs(text, (raw) => placed.get(raw) ?? null).text : text, imported };
     }
 
     async function writeAssetFile(rel, file) {
@@ -6023,8 +6343,8 @@
         .map((t) => state.index.tags.find((x) => x.id === t)?.name)
         .filter(Boolean);
       const head = [
-        `title: ${item.title || "未命名"}`,
-        `tags: [${tags.join(", ")}]`,
+        `title: ${MP.yamlText(item.title || "未命名")}`,
+        `tags: [${tags.map((t) => MP.yamlText(t, true)).join(", ")}]`,
         ...extra,
       ].join("\n");
       return `---\n${head}\n---\n\n${String(body || "").replace(/^\s*\n+/, "")}`;
@@ -6035,6 +6355,7 @@
       let n = 0;
       for (const it of items) {
         try {
+          if (!(await settleForRewrite(it))) continue;
           const raw = await readDocText(it);
           const fm = parseFrontMatter(raw);
           if (!/^\uFEFF?---\r?\n/.test(String(raw))) continue;
@@ -6233,9 +6554,9 @@
       return html;
     }
 
-    function standaloneHtml(title, bodyHtml) {
+    function standaloneHtml(title, bodyHtml, css = "") {
       return `<!doctype html><html lang="zh"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" /><title>${escapeHtml(title)}</title>
-<style id="mdm-fullwidth">${exportHtmlFullWidthCss()}</style></head><body>${buildToc(bodyHtml)}${bodyHtml}</body></html>`;
+<style id="mdm-fullwidth">${exportHtmlFullWidthCss()}</style>${css ? `<style>${css}</style>` : ""}</head><body>${buildToc(bodyHtml)}${bodyHtml}</body></html>`;
     }
 
     async function exportItemsToZip(ids) {
@@ -6245,32 +6566,27 @@
         return;
       }
       const zip = new window.JSZip();
-      const usedNames = new Set();
       let n = 0;
+      const failed = [];
       for (const id of ids) {
         const it = findItem(id);
         if (!it) continue;
-        let text = state.bodyCache.get(id);
-        if (text == null) {
-          try {
-            text = await readDocText(it);
-            state.bodyCache.set(id, text);
-          } catch (_) {
-            text = "";
+        try {
+          const text = id === state.currentId && state.dirty ? buildFrontMatterBlock(it, getEditorText()) : await readDocText(it);
+          // 保留目录结构，图片和文档的相对位置才对得上
+          zip.file(it.fileName, text);
+          for (const ref of MP.collectRawRefs(text)) {
+            if (/\.(md|markdown)([?#]|$)/i.test(ref)) continue;
+            const hit = await readRefBlob(it.fileName, ref);
+            if (hit) zip.file(hit.path, hit.blob);
           }
+          n += 1;
+        } catch (_) {
+          failed.push(it.title);
         }
-        let name = `${slugify(it.title)}.md`;
-        let k = 2;
-        while (usedNames.has(name)) name = `${slugify(it.title)}-${k++}.md`;
-        usedNames.add(name);
-        zip.file(name, text);
-        for (const rel of collectReferencedAssets(text)) {
-          try {
-            zip.file(rel, await readAssetBlob(rel));
-          } catch (_) {}
-        }
-        n += 1;
       }
+      if (failed.length) setErr(`有 ${failed.length} 篇读不出来，没打进包里：${failed.slice(0, 5).join("、")}`);
+
       if (!n) {
         toast("没有可导出的文档");
         return;
@@ -6285,6 +6601,8 @@
      * 超高内容用高清分块 html2canvas，再 drawImage 拼成一张（只下载一个文件）。
      */
     async function capturePreviewAsOnePng(target) {
+      // 图片（含烤好的图表）没解码完高度是 0，先量就会把后半篇截掉
+      await Promise.all([...target.querySelectorAll("img")].map((img) => img.decode().catch(() => {})));
       const fullH = Math.max(1, target.scrollHeight || target.clientHeight || 1);
       const fullW = Math.max(1, target.clientWidth || 820);
       const MAX_CANVAS = 16384;
@@ -6366,68 +6684,9 @@
       return holder.querySelector("svg");
     }
 
-    async function ensureMermaidLib() {
-      if (window.mermaid) return true;
-      try {
-        if (!mermaidLoading) mermaidLoading = window.DevToolsLazy?.loadVendor?.("mermaid");
-        await mermaidLoading;
-      } catch (_) {
-        return false;
-      }
-      return Boolean(window.mermaid);
-    }
-
-    /** 导出用浅色主题渲染，避免暗色图在 Word/PDF/HTML 里看不见或发黑难认 */
-    async function renderMermaidSourceToSvg(src) {
-      const code = String(src || "").trim();
-      if (!code) throw new Error("空图表");
-      const cacheKey = `export::${code}`;
-      // 绝不能回落到预览缓存：预览可能是 dark 主题 SVG，导出页浅底上会「空白」
-      const cached = state.mermaidCache.get(cacheKey);
-      if (cached && !/Syntax error in text/i.test(cached)) return cached;
-      if (!(await ensureMermaidLib())) throw new Error("Mermaid 未加载");
-      try {
-        window.mermaid.initialize({
-          startOnLoad: false,
-          securityLevel: "strict",
-          suppressErrorRendering: true,
-          theme: "default",
-        });
-      } catch (_) {}
-      const stage = ensureMermaidStage();
-      const id = `mmdx${Math.random().toString(36).slice(2, 9)}`;
-      try {
-        const { svg } = stage
-          ? await window.mermaid.render(id, code, stage)
-          : await window.mermaid.render(id, code);
-        scrubMermaidErrorArtifacts(id);
-        if (!svg || /Syntax error in text/i.test(svg)) throw new Error("图表语法有误");
-        state.mermaidCache.set(cacheKey, svg);
-        if (state.mermaidCache.size > 80) {
-          const first = state.mermaidCache.keys().next().value;
-          state.mermaidCache.delete(first);
-        }
-        return svg;
-      } catch (err) {
-        scrubMermaidErrorArtifacts(id);
-        throw err;
-      } finally {
-        clearMermaidStage();
-        // 恢复预览主题，避免后续预览重渲被卡在 default
-        try {
-          window.mermaid.initialize({
-            startOnLoad: false,
-            securityLevel: "strict",
-            suppressErrorRendering: true,
-            theme: document.documentElement.dataset.themeScheme === "light" ? "default" : "dark",
-          });
-        } catch (_) {}
-      }
-    }
-
     async function svgMarkupToPngBase64(svgHtml, scale = 2) {
       const el = parseSvgMarkup(svgHtml);
-      const markup = el ? mermaidSvgForExport(el) : String(svgHtml || "");
+      const markup = el ? F.svgForExport(el, { bg: "#ffffff" }) : String(svgHtml || "");
       const s = Math.max(1, Number(scale) || 2);
       let blob = null;
       try {
@@ -6462,11 +6721,11 @@
      * 把 mermaid 烤成图片/占位，Pandoc/HTML/长图才能按「图表」显示而不是代码块。
      * @param {string} mdText
      * @param {{ mode?: "file"|"data"|"html", scale?: number }} [opts]
-     *   file=assets/ 路径；data=MD 内联 data URL；html=导出占位符（渲染后再注入 SVG，避开 MD/DOMPurify 对超长 data URL 的坑）
+     *   file=assets/ 路径；data=MD 内联 data URL；rawhtml=直接内嵌 <figure>；html=导出占位符（渲染后再注入 SVG，避开 MD/DOMPurify 对超长 data URL 的坑）
      */
     async function bakeChartsForExport(mdText, opts = {}) {
       const src = String(mdText || "");
-      const mode = opts.mode === "data" ? "data" : opts.mode === "html" ? "html" : "file";
+      const mode = ["data", "html", "rawhtml"].includes(opts.mode) ? opts.mode : "file";
       const scale = Math.max(1, Number(opts.scale) || 2);
       const hits = findMermaidFences(src);
       if (!hits.length) return { text: src, images: [], chartCount: 0, failed: 0 };
@@ -6493,7 +6752,8 @@
               p,
               new Promise((_, rej) => setTimeout(() => rej(new Error(`${label}超时 ${ms / 1000}s`)), ms)),
             ]);
-          const svgRaw = await withTimeout(renderMermaidSourceToSvg(code), 45000, `图表${n}渲染`);
+          // 导出固定浅色：深色图放进 Word / PDF / 白底网页会看不见
+          const svgRaw = await withTimeout(drawMermaid(code, "light"), 45000, `图表${n}渲染`);
           const alt = `图表${n}`;
           if (mode === "html") {
             // HTML 单文件：烤浅色 PNG，导出后再注入（避开 MD/DOMPurify 吃掉超长 data URL；
@@ -6519,7 +6779,6 @@
               figInner = `<div class="mdm-mermaid-svg" aria-label="${escapeHtml(alt)}">${markup}</div>`;
             }
             out += `\n\n<figure class="mdm-mermaid">${figInner}</figure>\n\n`;
-            chartCount += 1;
           } else {
             const b64 = await withTimeout(svgMarkupToPngBase64(svgRaw, scale), 45000, `图表${n}栅格化`);
             if (mode === "data") {
@@ -6570,43 +6829,44 @@
       return out;
     }
 
-    async function buildExportHtml(text) {
+    async function buildExportHtml(text, docPath) {
       await ensureKatex().catch(() => false);
       // scale:2 清晰；浅色 mermaid → PNG，注入时不经 DOMPurify
       const baked = await bakeChartsForExport(text, { mode: "html", scale: 2 });
       let html = renderMarkdown(baked.text);
       html = injectHtmlChartPlaceholders(html, baked.images);
-      html = await inlineAssetsForExport(html);
-      return { html, chartCount: baked.chartCount || 0, failed: baked.failed || 0 };
+      html = await inlineAssetsForExport(html, docPath);
+      const css = await F.katexCssFor(html, KATEX_BASE);
+      return { html, css, chartCount: baked.chartCount || 0, failed: baked.failed || 0 };
     }
 
     async function exportCurrent(fmt, target) {
       const item = target?.item || findItem(state.currentId);
       if (!item) return;
-      const text = target && target.text != null ? target.text : getEditorText();
+      // 列表右键导出时拿到的是整份文件：头部去掉，免得导出件里多一段 front matter
+      const text = target && target.text != null ? parseFrontMatter(target.text).body : getEditorText();
+      const docPath = item.fileName;
       const title = item.title || "document";
       try {
         if (fmt === "md") {
-          const mdText = buildFrontMatterBlock(item, text);
-          const images = await collectReferencedAssetsWithData(text).catch(() => []);
-          if (images.length && window.JSZip) {
+          const { text: body, images } = await packRefs(text, docPath);
+          const mdText = buildFrontMatterBlock(item, body);
+          if (images.length && typeof window.JSZip !== "function") await ensureVendor("jszip");
+          if (images.length && typeof window.JSZip === "function") {
             const zip = new window.JSZip();
             zip.file(`${slugify(title)}.md`, mdText);
-            for (const im of images) {
-              const rel = String(im.path || "").replace(/^\.\//, "").replace(/^\/+/, "");
-              if (rel) zip.file(rel, im.dataBase64, { base64: true });
-            }
+            for (const im of images) zip.file(im.path, im.blob);
             const blob = await zip.generateAsync({ type: "blob" });
             downloadBlob(blob, `${slugify(title)}.zip`);
-            toast(`已打包导出（含 ${images.length} 张图片）`);
+            toast(`已打包导出（含 ${images.length} 个图片 / 附件）`);
             return;
           }
           downloadBlob(new Blob([mdText], { type: "text/markdown;charset=utf-8" }), `${slugify(title)}.md`);
           return;
         }
         if (fmt === "html-standalone") {
-          const { html, chartCount, failed } = await buildExportHtml(text);
-          downloadBlob(new Blob([standaloneHtml(title, html)], { type: "text/html;charset=utf-8" }), `${slugify(title)}.html`);
+          const { html, css, chartCount, failed } = await buildExportHtml(text, docPath);
+          downloadBlob(new Blob([standaloneHtml(title, html, css)], { type: "text/html;charset=utf-8" }), `${slugify(title)}.html`);
           if (chartCount && !failed) toast(`已导出 HTML（已嵌入 ${chartCount} 个图表）`);
           else if (chartCount && failed) toast(`已导出 HTML（嵌入 ${chartCount} 个，${failed} 个失败）`);
           else if (failed) toast(`已导出 HTML（${failed} 个图表未能嵌入，请看控制台）`);
@@ -6623,7 +6883,7 @@
           let attemptedInstall = false;
           let lastErr = null;
           const runPdfExport = async () => {
-            await exportViaPandoc(text, "pdf", title, true, { paper });
+            await exportViaPandoc(text, "pdf", title, true, { paper, docPath });
             toast(
               paper === "ultrawide"
                 ? `已导出超宽预览 PDF（${paperLabel}）`
@@ -6670,10 +6930,10 @@
                 });
                 if (!okPrint) throw lastErr;
               }
-              const printed = await buildExportHtml(text);
+              const printed = await buildExportHtml(text, docPath);
               const w = window.open("", "_blank");
               if (!w) throw new Error("弹窗被拦截，无法打印");
-              w.document.write(standaloneHtml(title, printed.html));
+              w.document.write(standaloneHtml(title, printed.html, printed.css));
               w.document.close();
               w.focus();
               setTimeout(() => w.print(), 300);
@@ -6715,10 +6975,10 @@
               });
               if (!okPrint) throw lastErr || new Error(failMsg);
             }
-            const printed = await buildExportHtml(text);
+            const printed = await buildExportHtml(text, docPath);
             const w = window.open("", "_blank");
             if (!w) throw new Error("弹窗被拦截，无法打印");
-            w.document.write(standaloneHtml(title, printed.html));
+            w.document.write(standaloneHtml(title, printed.html, printed.css));
             w.document.close();
             w.focus();
             setTimeout(() => w.print(), 300);
@@ -6729,11 +6989,11 @@
           await ensureVendor("html2canvas");
           if (typeof window.html2canvas !== "function") throw new Error("截图库加载失败（请检查网络后重试）");
           // 先把 mermaid 烤进 HTML，避免预览未渲染/纯编辑模式只出代码块
-          const baked = await buildExportHtml(text);
+          const baked = await buildExportHtml(text, docPath);
           const tmp = document.createElement("div");
-          tmp.className = "markdown-body";
-          tmp.style.cssText =
-            "position:fixed;left:-10000px;top:0;width:820px;background:#fff;color:#111;padding:16px;box-sizing:border-box";
+          // 长图固定白底：连同字色、边框、代码高亮一起换成浅色，不然深色主题导出来是浅字白底
+          tmp.className = "markdown-body mdm-export-light";
+          tmp.style.cssText = "position:fixed;left:-10000px;top:0;width:820px;padding:16px;box-sizing:border-box";
           tmp.innerHTML = baked.html;
           document.body.appendChild(tmp);
           try {
@@ -6759,30 +7019,32 @@
           }
           return;
         }
-        await exportViaPandoc(text, fmt, title);
+        await exportViaPandoc(text, fmt, title, false, { docPath });
       } catch (err) {
         setErr(`导出失败：${err.message || err}`);
       }
     }
 
-    async function collectReferencedAssetsWithData(text) {
-      if (!state.mode) return [];
-      const refs = new Set();
-      const s = String(text || "");
-      for (const re of [/!\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, /(?:src|href)\s*=\s*["']([^"']+)["']/gi]) {
-        let m;
-        while ((m = re.exec(s))) if (isRelativeRef(m[1])) refs.add(m[1].replace(/^\.\//, "").replace(/^\/+/, ""));
+    /**
+     * 单篇导出要带走的本地文件。文档会被放到导出包的根目录，所以 ../ 之类的引用改写成 assets/…。
+     * @returns {Promise<{ text: string, images: { path: string, blob: Blob }[] }>}
+     */
+    async function packRefs(text, docPath) {
+      const src = String(text || "");
+      const placed = new Map();
+      const images = new Map();
+      if (!state.mode) return { text: src, images: [] };
+      for (const raw of MP.collectRawRefs(src)) {
+        if (/\.(md|markdown)([?#]|$)/i.test(raw)) continue;
+        const hit = await readRefBlob(docPath, raw);
+        if (!hit || hit.blob.size > 64 * 1024 * 1024) continue;
+        const plain = MP.joinRelPath("", MP.decodeRef(raw.replace(/[?#].*$/, "")));
+        let path = plain || `assets/${MP.baseOfPath(hit.path)}`;
+        for (let n = 2; images.has(path) && images.get(path).from !== hit.path; n += 1) path = `assets/${n}-${MP.baseOfPath(hit.path)}`;
+        images.set(path, { path, blob: hit.blob, from: hit.path });
+        if (path !== plain) placed.set(raw, MP.encodeRefPath(path));
       }
-      const out = [];
-      for (const rel of refs) {
-        try {
-          const blob = await readAssetBlob(rel);
-          if (blob.size > 64 * 1024 * 1024) continue;
-          const dataUrl = await blobToDataUrl(blob);
-          out.push({ path: rel, dataBase64: dataUrl.split(",")[1] || "" });
-        } catch (_) {}
-      }
-      return out;
+      return { text: placed.size ? MP.rewriteRefs(src, (raw) => placed.get(raw) ?? null).text : src, images: [...images.values()] };
     }
 
     async function fetchPandocJson(pathname) {
@@ -7056,8 +7318,11 @@
               : `已嵌入 ${baked.chartCount} 个图表（仍在浏览器）`
             : "读取本地图片…"
         );
-        const assetImages = await collectReferencedAssetsWithData(baked.text).catch(() => []);
-        const images = isHtml ? assetImages : [...assetImages, ...(baked.images || [])];
+        const packed = await packRefs(baked.text, extra.docPath);
+        const images = baked.images || [];
+        for (const im of packed.images) {
+          images.push({ path: im.path, dataBase64: (await blobToDataUrl(im.blob)).split(",")[1] || "" });
+        }
         const plan =
           typeof QR.exportPandocPlan === "function" ? QR.exportPandocPlan(to) : { from: "gfm", args: [] };
         // HTML：允许 MD 内 raw figure/svg；Pandoc 不支持时再回退 gfm
@@ -7084,7 +7349,7 @@
               method: "POST",
               headers: { "Content-Type": "application/json", "X-Adb-Token": token(), "X-Ffmpeg-Token": token() },
               body: JSON.stringify({
-                text: baked.text,
+                text: packed.text,
                 to,
                 from,
                 title,
@@ -7464,35 +7729,39 @@
 
     // ---- dir picking ----
     /**
-     * 切换存储模式：切换前先给当前库拍个 ZIP 快照；若切换后目标库为空，
-     * 询问是否把原库迁移过来（不迁移时原数据仍留在旧存储里，不会被删）。
+     * 切换存储：先把没存的写完并拍个 ZIP 快照；切过去若目标库是空的，问要不要把原库迁过来
+     * （不迁移时原数据仍留在旧存储里，不会被删）。打开失败则退回原来的库。
+     * @returns {Promise<boolean>}
      */
     async function withOptionalMigration(switchFn) {
-      const prevCount = (state.index?.items || []).length;
-      let snap = null;
-      if (prevCount) {
-        try {
-          snap = await buildLibraryZip();
-        } catch (_) {}
+      if (!(await settleCurrent())) return false;
+      const prev = { mode: state.mode, dirHandle: state.dirHandle, connected: state.connected };
+      const prevCount = prev.connected ? indexForSave().items.length : 0;
+      const snap = prevCount ? await buildLibraryZip().catch(() => null) : null;
+      try {
+        await switchFn();
+      } catch (err) {
+        Object.assign(state, prev);
+        if (prev.connected) await initAfterStorage(prev.mode === "dir" ? prev.dirHandle.name : IDB_LABEL).catch(() => {});
+        setErr(`打不开这个存储：${err.message || err}`);
+        return false;
       }
-      await switchFn();
-      const nowCount = (state.index?.items || []).length;
-      if (snap && !nowCount) {
-        const yes = await confirmModal({
-          title: "迁移原来的文档？",
-          body: `目标存储里是空的。是否把切换前的 ${prevCount} 篇文档（含分类、标签、图片资源）复制过来？\n\n选「不迁移」也不会删除原数据，只是当前看不到。`,
-          okText: "迁移过来",
-        });
-        if (yes) {
-          try {
-            await importLibrary(snap);
-            toast("已迁移到当前存储");
-          } catch (err) {
-            setErr(`迁移失败：${err.message || err}`);
-          }
-        }
-      }
+      if (!snap || indexForSave().items.length) return true;
+      const yes = await confirmModal({
+        title: "迁移原来的文档？",
+        body: `目标存储里是空的。是否把切换前的 ${prevCount} 篇文档（含分类、标签、图片资源）复制过来？\n\n选「不迁移」也不会删除原数据，只是当前看不到。`,
+        okText: "迁移过来",
+      });
+      if (!yes) return true;
+      await importLibrary(snap.blob);
+      if (snap.failed.length) setErr(`有 ${snap.failed.length} 个文件在原库里读不出来，没迁过来：${snap.failed.slice(0, 5).join("、")}`);
+      dropBlankDraft();
+      await openInitialDoc();
+      return true;
     }
+
+    const IDB_LABEL = "浏览器本地存储";
+    const MODE_KEY = "devtools-mdm-mode";
 
     async function pickDir() {
       if (!window.showDirectoryPicker) {
@@ -7509,62 +7778,108 @@
         if (String(err?.name) !== "AbortError") setErr(err.message || String(err));
         return;
       }
-      await withOptionalMigration(async () => {
+      const ok = await withOptionalMigration(async () => {
         state.dirHandle = handle;
         state.mode = "dir";
-        await idbSet("kv", DIR_KEY, handle);
         await initAfterStorage(handle.name);
-        // 新连接：立刻引导记住本机路径（系统选目录 / 粘贴），避免日后全盘反查
-        if (!readRememberedDir(handle.name)) {
-          void ensureDirPathGuided({ reason: "connect" });
-        }
+        await idbSet("kv", DIR_KEY, handle);
       });
+      // 新连接：引导记住本机路径（系统选目录 / 粘贴），避免日后全盘反查
+      if (ok && !readRememberedDir(handle.name)) void ensureDirPathGuided({ reason: "connect" });
+    }
+
+    /** 上次的文件夹还在、只是浏览器收回了权限：直接要回权限，不用重新找文件夹 */
+    async function reconnectDir() {
+      if (state.connected) return true;
+      if (state.mode !== "dir" || !state.dirHandle) {
+        setErr("请先选择文件夹，或进入本地存储模式");
+        return false;
+      }
+      try {
+        const perm = await state.dirHandle.requestPermission({ mode: "readwrite" });
+        if (perm !== "granted") throw new Error("未获得文件夹读写权限");
+        await initAfterStorage(state.dirHandle.name);
+        return true;
+      } catch (err) {
+        setErr(`连接文件夹失败：${err.message || err}`);
+        return false;
+      }
     }
 
     async function useIdbMode() {
       state.mode = "idb";
       state.dirHandle = null;
-      await initAfterStorage("浏览器本地存储");
+      await initAfterStorage(IDB_LABEL);
     }
 
     async function initAfterStorage(label) {
       setErr("");
-      state.bodyCache.clear();
-      refsCache.clear();
-      state.persistedIdx.clear();
-        state.index = await loadIndexFromStorage();
-        if (!state.index || typeof state.index !== "object") state.index = emptyIndex();
-        ensureDefaultTagInIndex(state.index);
-      state.index.items = (state.index.items || []).map((it, i) => ({
-        ...it,
-        titleSaved: it.titleSaved == null ? it.title : it.titleSaved,
-        order: Number.isFinite(it.order) ? it.order : i,
-      }));
-      cacheIndex();
+      const index = await loadIndexFromStorage();
+      // 换库：上一个库的当前文档、选中项、撤销记录和各种缓存都不能带过来
+      window.clearTimeout(state.autoSaveTimer);
+      state.currentId = "";
+      state.dirty = false;
+      if (state.view) setEditorText("");
+      if (els.title) els.title.value = "";
+      state.selected.clear();
+      state.activeTag = "";
+      state.lastDeleted = null;
+      state.conflictItem = null;
+      if (els.conflict) els.conflict.hidden = true;
+      [state.bodyCache, state.persistedIdx, state.lastSnap, state.lastSnapText, state.crlf, refsCache].forEach((m) => m.clear());
+      clearAssetCache();
+      state.index = ensureDefaultTagInIndex(index && typeof index === "object" ? index : emptyIndex());
+      state.index.items = (state.index.items || [])
+        .filter((it) => it?.fileName && !it.unsaved)
+        .map((it, i) => ({
+          ...it,
+          titleSaved: it.titleSaved == null ? it.title : it.titleSaved,
+          order: Number.isFinite(it.order) ? it.order : i,
+        }));
+      state.connected = true;
+      try {
+        localStorage.setItem(MODE_KEY, state.mode);
+      } catch (_) {}
       els.layout && (els.layout.hidden = false);
       els.dirLabel && (els.dirLabel.textContent = `存储：${label}`);
-      const total = (state.index.items || []).length;
-      if (total > 3000 && els.dirLabel) els.dirLabel.textContent += ` · ${total} 篇（库较大，建议分库或筛选）`;
-      [els.newBtn, els.importDirBtn].forEach((b) => b && (b.disabled = false));
+      [els.newBtn, els.importDirBtn, els.exportLib, els.importLib, els.importBtn].forEach((b) => b && (b.disabled = false));
       applyModeUI();
-      [els.exportLib, els.importLib].forEach((b) => b && (b.disabled = false));
-      els.importBtn && (els.importBtn.disabled = false);
-      renderSidebar();
-      updateSaveBtn();
-      els.empty && (els.empty.hidden = Boolean(state.currentId));
       ensureEditor();
       ensureKatexCss();
       bindEditorMedia();
       bindEditorScroll();
       bindMinimap();
       await loadSearchIdx();
+      // 第一次打开的文件夹：先把里面（含子目录）的 .md 收进列表，再决定打开哪篇
+      const isFirst = state.mode === "dir" && !state.index.items.length;
+      if (isFirst) {
+        setSaveStatus("正在读取文件夹…");
+        const res = await syncFolderIndex((n, total) => setSaveStatus(`正在读取文件夹… ${n}/${total}`));
+        setSaveStatus("");
+        if (res.added) toast(`已载入 ${res.added} 篇文档（含子文件夹）`);
+      }
+      const total = state.index.items.length;
+      if (total > 3000 && els.dirLabel) els.dirLabel.textContent += ` · ${total} 篇（库较大，建议分库或筛选）`;
+      cacheIndex();
+      renderSidebar();
+      updateSaveBtn();
       await openInitialDoc();
-      warmBodyCache();
+      els.empty && (els.empty.hidden = Boolean(state.currentId));
       updatePathBanner();
       void autoExpireTrash();
       watchExternalChanges();
-      if (state.view && CMresize) CMresize();
-      toast(`已连接：${label}`);
+      CMresize();
+      if (!isFirst) toast(`已连接：${label}`);
+      // 老库：后台补上外部新放进来的文档、认出外部改名
+      if (state.mode === "dir" && !isFirst) {
+        const dir = state.dirHandle;
+        const res = await syncFolderIndex().catch(() => null);
+        if (state.dirHandle === dir && (res?.added || res?.renamed)) {
+          renderSidebar();
+          toast(`文件夹有变化：${[res.added && `新增 ${res.added} 篇`, res.renamed && `改名 ${res.renamed} 篇`].filter(Boolean).join(" · ")}`);
+        }
+      }
+      warmBodyCache();
     }
 
     function CMresize() {
@@ -7572,7 +7887,10 @@
     }
 
     // ---- events ----
-    els.pickDir?.addEventListener("click", () => void pickDir());
+    els.pickDir?.addEventListener("click", () => {
+      if (state.mode === "dir" && state.dirHandle && !state.connected) void reconnectDir();
+      else void pickDir();
+    });
     els.pathPick?.addEventListener("click", () => {
       if (state.mode !== "dir" || !state.dirHandle) return;
       void pickAndRememberAbsDir(state.dirHandle.name);
@@ -7594,7 +7912,7 @@
     });
     applyModeUI();
     els.useIdb?.addEventListener("click", async () => {
-      if (state.mode === "idb") return;
+      if (state.mode === "idb" && state.connected) return;
       const ok = await confirmModal({
         title: "切换到本地存储模式？",
         body:
@@ -7606,7 +7924,7 @@
       });
       if (ok) await withOptionalMigration(() => useIdbMode());
     });
-    els.newBtn?.addEventListener("click", newDoc);
+    els.newBtn?.addEventListener("click", () => void newDoc());
     els.save?.addEventListener("click", () => void saveCurrent());
     els.del?.addEventListener("click", () => void deleteCurrent());
     els.importBtn?.addEventListener("change", (e) => {
@@ -7764,6 +8082,7 @@
       if (e.target === els.searchModal) closePopovers();
     });
     document.addEventListener("keydown", (e) => {
+      if (!panelActive()) return; // 切到别的工具后别再抢快捷键
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === "F" || e.key === "f")) {
         e.preventDefault();
         openSearchModal();
@@ -7912,7 +8231,8 @@
       state.dragFromHandle = false;
       clearDropMarks();
     });
-    // 触屏拖拽排序（HTML5 DnD 在触屏无效）：实时显示落点，松手才落位
+    // 触屏拖拽排序（HTML5 DnD 在触屏无效）：实时显示落点，松手才落位。
+    // 只认拖动柄：整行都能拖的话，快速滑动列表会顺手把文档换了位置
     (function bindTouchReorder() {
       const list = els.list;
       if (!list) return;
@@ -7921,7 +8241,7 @@
       let startY = 0;
       list.addEventListener("pointerdown", (e) => {
         if (e.pointerType !== "touch" || state.sort !== "order") return;
-        const b = e.target.closest?.("[data-id]");
+        const b = e.target.closest?.(".mdm-drag-handle:not(.is-off)")?.closest("[data-id]");
         if (!b) return;
         touchId = b.dataset.id;
         startY = e.clientY;
@@ -7947,12 +8267,12 @@
         },
         { passive: false }
       );
-      const end = () => {
+      const end = (e) => {
         if (!touchId) return;
-        const wasDragging = dragging;
+        const drop = dragging && e.type === "pointerup"; // 被系统手势打断（pointercancel）不算松手
         touchId = "";
         dragging = false;
-        if (wasDragging) void commitDrop();
+        if (drop) void commitDrop();
         else {
           dragId = "";
           dropTarget = { id: "", place: "" };
@@ -7997,7 +8317,10 @@
           const it = findItem(id);
           if (it) {
             it.tagIds = it.tagIds || [];
-            if (tid && !it.tagIds.includes(tid)) it.tagIds.push(tid);
+            if (tid && !it.tagIds.includes(tid)) {
+              it.tagIds.push(tid);
+              await writeTagsToDoc(it);
+            }
           }
         }
         await saveIndexToStorage();
@@ -8007,36 +8330,26 @@
       }
       if (act === "delete") {
         if (!window.confirm(`删除选中的 ${ids.length} 篇？（会移入回收站）`)) return;
-        state.lastDeleted = []; // 批量删除：整体作为一次可撤销操作
+        // 批量删除：整体作为一次可撤销操作
+        const gone = [];
+        const failed = [];
         for (const id of ids) {
           const it = findItem(id);
-          if (it) {
-            let raw = "";
-            try {
-              raw = await readDocText(it);
-            } catch (_) {}
-            try {
-              await trashDoc(it);
-            } catch (_) {}
-            state.lastDeleted = (state.lastDeleted || []).concat([{ item: { ...it }, raw }]);
-            state.bodyCache.delete(id);
-            state.persistedIdx.delete(id);
+          if (!it) continue;
+          try {
+            gone.push(await removeItemToTrash(it));
+          } catch (err) {
+            failed.push(`${it.title}（${err.message || err}）`);
           }
         }
-        const sel = new Set(ids);
-        state.index.items = state.index.items.filter((x) => !sel.has(x.id));
+        state.lastDeleted = gone;
         normalizeOrders();
-        if (sel.has(state.currentId)) {
-          state.currentId = "";
-          setEditorText("");
-          renderPreview();
-          els.empty && (els.empty.hidden = false);
-        }
         state.selected.clear();
         await saveIndexToStorage();
         renderSidebar();
         updateSaveBtn();
-        toast(`已删除 ${ids.length} 篇`);
+        if (failed.length) setErr(`${failed.length} 篇没删掉，文件还在原处：${failed.slice(0, 3).join("、")}`);
+        toast(`已删除 ${gone.length} 篇（Ctrl+Z 撤销）`);
         return;
       }
       if (act === "untag") {
@@ -8055,7 +8368,7 @@
           if (it && (it.tagIds || []).includes(tag.id)) {
             it.tagIds = it.tagIds.filter((x) => x !== tag.id);
             n += 1;
-            void syncTagToFile(it);
+            await writeTagsToDoc(it);
           }
         }
         await saveIndexToStorage();
@@ -8070,27 +8383,22 @@
         const suf = window.prompt("标题后缀（可留空）：", "");
         if (suf === null) return;
         const pairs = [];
+        const failed = [];
         for (const id of ids) {
           const it = findItem(id);
           if (!it) continue;
-          const nt = `${pre}${it.title}${suf}`;
-          const oldName = it.fileName;
-          it.title = nt;
-          it.fileName = uniqueFileName(nt, it.id, { dirPrefix: dirPrefixOfFileName(oldName) });
-          it.titleSaved = nt;
           try {
-            const t = await readDocText({ ...it, fileName: oldName }).catch(() => "");
-            await writeDocText(it, t);
-            if (oldName && oldName !== it.fileName) {
-              await removeDocFile({ ...it, fileName: oldName });
-              pairs.push([oldName, it.fileName]);
-            }
-          } catch (_) {}
+            pairs.push(await retitleDoc(it, `${pre}${it.title}${suf}`));
+            if (id === state.currentId && els.title) els.title.value = it.title;
+          } catch (err) {
+            failed.push(`${it.title}（${err.message || err}）`);
+          }
         }
         const refs = await updateIncomingRefsBatch(pairs);
         await saveIndexToStorage();
         renderSidebar();
-        toast(refs ? `已重命名 ${ids.length} 篇，并更新 ${refs} 篇文档中的引用` : `已重命名 ${ids.length} 篇`);
+        if (failed.length) setErr(`${failed.length} 篇没改成：${failed.slice(0, 3).join("、")}`);
+        toast(`已重命名 ${pairs.length} 篇${refs ? `，并更新 ${refs} 篇文档中的引用` : ""}`);
         return;
       }
       if (act === "export") {
@@ -8183,27 +8491,30 @@
         openImageTools(img);
         return;
       }
-      const anchor = e.target.closest?.('a[href^="#"]');
-      if (anchor) {
-        let id = (anchor.getAttribute("href") || "").slice(1);
-        try { id = decodeURIComponent(id); } catch (_) {}
-        let target = id ? document.getElementById(id) : null;
-        if (!target) {
-          const want = id.trim();
-          target = [...els.preview.querySelectorAll("h1,h2,h3,h4,h5,h6")].find((h) => (h.textContent || "").trim() === want);
-        }
-        if (target && els.preview.contains(target)) {
-          e.preventDefault();
-          target.scrollIntoView({ behavior: "smooth", block: "start" });
-        }
+      const link = e.target.closest?.("a[href]");
+      if (link?.dataset.mdmOpen) {
+        e.preventDefault();
+        void openLinkedDoc(link.dataset.mdmOpen, link.dataset.mdRef);
+        return;
+      }
+      if (link?.dataset.mdRef && !link.dataset.mdmAsset) {
+        // 没解析出来的相对链接：放行会打开站点下的 404 页
+        e.preventDefault();
+        toast(`库里没找到：${MP.decodeRef(link.dataset.mdRef)}`);
+        return;
+      }
+      if (link?.getAttribute("href").startsWith("#")) {
+        // 一律拦下：location.hash 变了会被整站当成「切换工具」
+        e.preventDefault();
+        F.findHeading(els.preview, link.getAttribute("href").slice(1))?.scrollIntoView({ behavior: "smooth", block: "start" });
         return;
       }
       const cb = e.target.closest?.("input.mdm-task-cb");
       if (cb) {
-        e.preventDefault();
+        // 不能 preventDefault：浏览器会在派发结束后把勾选还原，要等预览重渲才变，像「点了没反应」
         const next = toggleTaskCheckbox(cb);
-        // preventDefault 拦了原生勾选；预览去抖前先立刻同步视觉，避免「点了没反应」
         if (typeof next === "boolean") cb.checked = next;
+        else e.preventDefault();
         return;
       }
       // 点预览里的标题 → 编辑器跳到对应标题（分屏时同步高亮大纲）
@@ -8219,12 +8530,7 @@
             syncOutlineActive();
           });
         }
-        return;
       }
-      const a = e.target.closest?.("a[data-mdm-open]");
-      if (!a) return;
-      e.preventDefault();
-      void openDoc(a.dataset.mdmOpen);
     });
     els.backlinks?.addEventListener("click", (e) => {
       const b = e.target.closest?.("[data-backlink]");
@@ -8291,11 +8597,12 @@
       try {
         if (act === "overwrite") {
           item.fileMtime = 0;
+          state.lastSnap.delete(item.id); // 被盖掉的外部版本留一份到历史
           await saveCurrent({ silent: true });
         } else if (act === "reload") {
-          const text = await readDocText(item);
+          const text = await readDocText(item, { load: true });
           const fm = parseFrontMatter(text);
-          setEditorText(fm.body);
+          setEditorText(editorBody(fm));
           state.bodyCache.set(item.id, fm.body);
           state.dirty = false;
           updateSaveBtn();
@@ -8306,13 +8613,24 @@
         } else if (act === "copy") {
           const text = getEditorText();
           const title = `${item.title}（副本）`;
-          const copy = { ...item, id: uid(), title, titleSaved: title, fileName: uniqueFileName(title, ""), fileMtime: 0, order: undefined };
-          await writeDocText(copy, text);
+          const copy = {
+            ...item,
+            id: uid(),
+            title,
+            titleSaved: title,
+            fileName: await freeFileName(title, null, dirPrefixOfFileName(item.fileName)),
+            fileMtime: 0,
+            histKey: undefined,
+            order: undefined,
+          };
+          await writeDocText(copy, buildFrontMatterBlock(copy, text));
           state.index.items.push(copy);
           normalizeOrders();
           await saveIndexToStorage();
+          state.dirty = false; // 我的版本已存成副本，原文跟随外部版本
+          await openDoc(item.id);
           renderSidebar();
-          setSaveStatus("已另存为副本");
+          setSaveStatus("已另存为副本，原文已载入外部版本");
         }
       } catch (err) {
         setErr(`处理冲突失败：${err.message || err}`);
@@ -8746,7 +9064,8 @@
               () => resolve()
             );
           } else if (entry.isDirectory) {
-            if (isSkippedScanDir(entry.name)) {
+            // assets/ 里的图片要跟着文档走，只挡 .git / .trash 这类
+            if (MP.isMdmSkippedAssetDir(entry.name)) {
               resolve();
               return;
             }
@@ -8799,9 +9118,12 @@
         }
         if (libEl?.checked) {
           if (!window.confirm(`在整库所有文档里把「${find}」替换为「${repl}」？\n会直接写入文件，建议先「导出库」备份。`)) return;
-          const items = state.index.items || [];
+          if (!(await settleCurrent())) return note("当前文档还没保存成功，先处理它再替换");
+          const items = (state.index.items || []).filter((it) => !it.unsaved);
           let docs = 0;
           let total = 0;
+          let curHit = false;
+          const failed = [];
           for (let i = 0; i < items.length; i += 1) {
             const it = items[i];
             try {
@@ -8818,13 +9140,18 @@
               it.updatedAt = Date.now();
               docs += 1;
               total += cnt;
-            } catch (_) {}
+              if (it.id === state.currentId) curHit = true;
+            } catch (_) {
+              failed.push(it.title);
+            }
             if (i % 10 === 0) note(`已处理 ${i + 1}/${items.length}…`);
           }
           await saveIndexToStorage();
           renderSidebar();
           renderBacklinks();
-          note(`整库替换完成：${docs} 篇 / ${total} 处`);
+          // 正开着的这篇也要换成新内容，否则接着写一保存又改回去了
+          if (curHit) await openDoc(state.currentId);
+          note(`整库替换完成：${docs} 篇 / ${total} 处${failed.length ? `；${failed.length} 篇读写失败：${failed.slice(0, 3).join("、")}` : ""}`);
           toast(`已替换 ${docs} 篇（${total} 处）`);
           return;
         }
@@ -8844,8 +9171,6 @@
       };
     }
 
-    const escRe = (s) => String(s || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
     /** 生成带尺寸/对齐的 <img>（Markdown 无此语法，用 HTML 形式，多数查看器都认） */
     function imgTagFor(rel, alt, widthPct, align) {
       const parts = [`src="${rel}"`];
@@ -8856,24 +9181,29 @@
       return `<img ${parts.join(" ")}>`;
     }
 
-    /** 把正文里该图片改成指定尺寸/对齐（支持 ![..](rel) 与已有 <img>） */
-    function applyImageStyle(rel, alt, opts = {}) {
-      const view = state.view;
-      if (!view || !rel) return false;
+    /**
+     * 把正文里该图片改成指定尺寸/对齐（支持 ![..](…) 与已有 <img>）。
+     * 按解析后的路径找，./、../、中文编码等写法都认；nth 区分同一张图在文中出现多次。
+     */
+    function applyImageStyle(path, nth, alt, opts = {}) {
+      if (!state.view || !path) return false;
       const text = getEditorText();
-      const tag = imgTagFor(rel, alt, opts.width, opts.align);
-      const htmlRe = new RegExp(`<img[^>]*src=["']${escRe(rel)}["'][^>]*>`, "i");
-      const mdRe = new RegExp(`!\\[[^\\]]*\\]\\(\\s*${escRe(rel)}(?:\\s+"[^"]*")?\\s*\\)`);
-      let next = "";
-      if (htmlRe.test(text)) next = text.replace(htmlRe, tag);
-      else if (mdRe.test(text)) next = text.replace(mdRe, tag);
-      else return false;
-      setEditorText(next);
-      state.dirty = true;
-      updateSaveBtn();
-      renderPreview();
-      scheduleAutoSave();
-      return true;
+      const docPath = currentDocPath();
+      const re = /!\[[^\]]*\]\(\s*(<[^<>\n]+>|[^\s()<>]+(?:\([^\s()<>]*\)[^\s()<>]*)*)(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)|<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*>/gi;
+      let seen = 0;
+      for (const m of text.matchAll(re)) {
+        const ref = m[1] ?? m[2] ?? m[3];
+        if (assetPathCache.get(`${docPath}\n${ref}`) !== path && !MP.resolveRefCandidates(docPath, ref).includes(path)) continue;
+        if (seen++ !== nth) continue;
+        const src = String(ref).replace(/^<|>$/g, "").replace(/"/g, "&quot;");
+        setEditorText(text.slice(0, m.index) + imgTagFor(src, alt, opts.width, opts.align) + text.slice(m.index + m[0].length));
+        state.dirty = true;
+        updateSaveBtn();
+        renderPreview();
+        scheduleAutoSave();
+        return true;
+      }
+      return false;
     }
 
     /** 点预览里的图片 → 小工具条改尺寸/对齐（单击；双击放大见 bindPreviewImgLightbox） */
@@ -8881,10 +9211,13 @@
       const rel = img.getAttribute("data-mdm-asset") || "";
       const alt = img.getAttribute("alt") || "";
       if (!rel) return;
+      const nth = [...els.preview.querySelectorAll("img[data-mdm-asset]")].filter((x) => x.getAttribute("data-mdm-asset") === rel).indexOf(img);
       document.querySelectorAll(".mdm-imgtools").forEach((n) => n.remove());
       const box = document.createElement("div");
       box.className = "mdm-imgtools";
       box.innerHTML =
+        `<button type="button" data-img-act="zoom">放大</button>` +
+        `<button type="button" data-img-act="dl">下载</button>` +
         `<span class="mdm-imgtools-label">尺寸</span>` +
         `<button type="button" data-img-w="25">小</button>` +
         `<button type="button" data-img-w="50">中</button>` +
@@ -8907,11 +9240,19 @@
           box.remove();
           return;
         }
+        const act = e.target.closest?.("[data-img-act]")?.dataset.imgAct;
+        if (act) {
+          box.remove();
+          if (act === "zoom") openImageLightbox(img);
+          else void downloadPreviewImage(img);
+          return;
+        }
         if (w) cur.width = w.dataset.imgW;
         if (a) cur.align = a.dataset.imgA;
         if (w || a) {
-          const ok = applyImageStyle(rel, alt, cur);
-          if (ok) toast(`已设为：${cur.width ? cur.width + "%" : "原始"} · ${({ left: "左", center: "中", right: "右" })[cur.align]}`);
+          const ok = applyImageStyle(rel, nth, alt, cur);
+          if (!ok) toast("没在正文里找到这张图的写法，未改动");
+          else toast(`已设为：${cur.width ? cur.width + "%" : "原始"} · ${({ left: "左", center: "中", right: "右" })[cur.align]}`);
           box.remove();
         }
       });
@@ -8926,65 +9267,11 @@
       }, 0);
     }
 
-    /** 量 SVG 导出尺寸：优先 viewBox，勿被 width=100% 的屏上缩略尺寸压扁 */
-    function measureSvgSize(svg) {
-      let viewBoxW = 0;
-      let viewBoxH = 0;
-      let baseW = 0;
-      let baseH = 0;
-      const attrW = String(svg.getAttribute("width") || "");
-      const attrH = String(svg.getAttribute("height") || "");
-      try {
-        const vb = svg.viewBox?.baseVal;
-        if (vb && vb.width && vb.height) {
-          viewBoxW = vb.width;
-          viewBoxH = vb.height;
-        }
-      } catch (_) {}
-      try {
-        baseW = svg.width?.baseVal?.value || 0;
-        baseH = svg.height?.baseVal?.value || 0;
-      } catch (_) {}
-      const r = svg.getBoundingClientRect?.() || { width: 0, height: 0 };
-      if (typeof MP.measureSvgExportSize === "function") {
-        return MP.measureSvgExportSize({
-          viewBoxW,
-          viewBoxH,
-          attrW,
-          attrH,
-          baseW,
-          baseH,
-          rectW: r.width,
-          rectH: r.height,
-        });
-      }
-      // 兜底：与 mdm-pure.measureSvgExportSize 同策略
-      if (viewBoxW && viewBoxH) return { w: viewBoxW, h: viewBoxH };
-      if (baseW && baseH && !/%/.test(attrW) && !/%/.test(attrH)) return { w: baseW, h: baseH };
-      if (r.width && r.height) return { w: r.width, h: r.height };
-      return { w: 800, h: 600 };
-    }
-
-    /** 序列化图表 SVG，并写入明确像素宽高，便于 <img> / canvas 栅格化 */
-    function mermaidSvgForExport(svg) {
-      const clone = svg.cloneNode(true);
-      if (!clone.getAttribute("xmlns")) clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
-      const { w, h } = measureSvgSize(svg);
-      clone.setAttribute("width", String(Math.round(w)));
-      clone.setAttribute("height", String(Math.round(h)));
-      clone.style.maxWidth = "none";
-      clone.style.height = "auto";
-      const body = new XMLSerializer().serializeToString(clone);
-      return body.startsWith("<?xml") ? body : `<?xml version="1.0" encoding="UTF-8"?>${body}`;
-    }
-
     /** HTML 嵌入兜底：保留 viewBox；勿写 height="auto"（非法长度，易高度塌成 0） */
     function mermaidSvgForHtmlEmbed(svg) {
       const clone = svg.cloneNode(true);
       if (!clone.getAttribute("xmlns")) clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
-      const { w, h } = measureSvgSize(svg);
-      const rw = Math.max(1, Math.round(w));
-      const rh = Math.max(1, Math.round(h));
+      const { w: rw, h: rh } = F.measureSvg(svg);
       clone.setAttribute("viewBox", `0 0 ${rw} ${rh}`);
       clone.removeAttribute("style");
       clone.removeAttribute("height"); // 高度交给 CSS / viewBox，避免 auto 塌陷
@@ -9020,18 +9307,12 @@
       await ensureVendor("html2canvas");
       if (typeof window.html2canvas !== "function") throw new Error("截图库加载失败");
       if (!el) throw new Error("无可截取内容");
-      const bg =
-        opts.backgroundColor !== undefined
-          ? opts.backgroundColor
-          : mime === "image/jpeg"
-            ? "#ffffff"
-            : "#ffffff";
       // dialog 带 data-html2canvas-ignore：不摘掉则克隆时整棵（含截图节点）被跳过
       const restoreIgnore = suspendCaptureIgnore(el);
       try {
         const canvas = await withExportTimeout(
           window.html2canvas(el, {
-            backgroundColor: bg,
+            backgroundColor: opts.backgroundColor || "#ffffff",
             scale,
             logging: false,
             useCORS: true,
@@ -9040,6 +9321,8 @@
             ignoreElements: (node) => {
               if (!node || node === el) return false;
               if (el.contains(node)) return false;
+              // 样式表必须留下，否则克隆页里折行、公式排版全丢
+              if (/^(HEAD|STYLE|LINK)$/i.test(node.tagName)) return false;
               // 仍需保留通往 el 的祖先链，否则克隆不到目标
               if (typeof node.contains === "function" && node.contains(el)) return false;
               return true;
@@ -9048,11 +9331,8 @@
           20000,
           timeoutLabel || "截图超时，请重试"
         );
-        if (!canvas || canvas.width < 2 || canvas.height < 2) {
-          throw new Error("截图像素为空");
-        }
         // 离屏 FO 常交出全透明画布却不抛错；当失败以便换非 FO / 回退路径
-        if (typeof MP.canvasLooksEmpty === "function" && MP.canvasLooksEmpty(canvas)) {
+        if (!canvas || canvas.width < 2 || canvas.height < 2 || MP.canvasLooksEmpty(canvas)) {
           throw new Error("截图像素为空");
         }
         const quality = mime === "image/png" ? undefined : 0.92;
@@ -9100,8 +9380,7 @@
         if (!s || !d || s.tagName !== d.tagName) continue;
         try {
           const cs = getComputedStyle(s);
-          const norm = (v) =>
-            typeof MP.normalizeCssColorForCapture === "function" ? MP.normalizeCssColorForCapture(v) : v;
+          const norm = MP.normalizeCssColorForCapture;
           for (const p of props) {
             let v = cs.getPropertyValue(p);
             if (p === "color" || p === "background-color" || p === "fill" || p === "stroke") v = norm(v);
@@ -9123,130 +9402,47 @@
       }
     }
 
+    /** 截图底色：取元素自身底色，半透明时叠到主题底上，保证不透明 */
     function resolveCaptureBg(fromEl, mime) {
-      let fallback =
-        document.documentElement.dataset.themeScheme === "light" ? "#ffffff" : "#0d1117";
-      try {
-        const bg0 = getComputedStyle(document.documentElement).getPropertyValue("--bg-0").trim();
-        if (/^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(bg0)) fallback = bg0;
-      } catch (_) {}
-      let raw = "";
-      try {
-        raw = getComputedStyle(fromEl || document.body).backgroundColor || "";
-      } catch (_) {}
-      if (typeof MP.normalizeCssColorForCapture === "function") {
-        raw = MP.normalizeCssColorForCapture(raw) || raw;
-      }
-      if (typeof MP.captureBackgroundColor === "function") {
-        return MP.captureBackgroundColor(raw, mime, fallback);
-      }
-      return raw && raw !== "rgba(0, 0, 0, 0)" ? raw : fallback;
+      const raw = getComputedStyle(fromEl).backgroundColor || "";
+      return MP.captureBackgroundColor(MP.normalizeCssColorForCapture(raw), mime, F.pageBg());
     }
 
     /**
-     * 按 lightbox 所见克隆再截：背景用 dialog 面板色（stage 半透明不能当底）；
-     * 图表优先克隆 SVG 本体并按天然尺寸铺满，避免多余 padding / 改活节点 transform。
+     * 表格 / 代码（网页内容）按放大层所见截图：克隆后内联计算样式，背景用 dialog 的不透明主题底。
+     * 图表与图片走原格式下载，不经过这里。
      * @param {HTMLElement} el
      * @param {string} mime
-     * @param {{ scale?: number, stageEl?: HTMLElement|null, padding?: number, label?: string }} [opts]
+     * @param {{ scale?: number, padding?: number, label?: string }} [opts]
      */
     async function captureLightboxVisual(el, mime, opts = {}) {
       if (!el) throw new Error("无可截取内容");
-      const scale = opts.scale || 2;
-      const dlg = el.closest?.("dialog") || document.querySelector("dialog[open]");
-      const stageEl = opts.stageEl || el.closest?.(".mdm-lightbox-stage") || el;
-      // 用户所见底色是 dialog 面板；stage 多为半透明叠层
-      const bg = resolveCaptureBg(dlg || stageEl || el, mime);
-      const svg =
-        (el.tagName && String(el.tagName).toLowerCase() === "svg" ? el : null) ||
-        el.querySelector?.("svg") ||
-        null;
-      const source = svg || el;
-      let color = "#e6edf3";
-      let fontFamily = "ui-sans-serif, system-ui, sans-serif";
-      let fontSize = "16px";
-      let lineHeight = "1.5";
-      let padCss = "0px";
-      try {
-        const cs = getComputedStyle(el);
-        color = cs.color || color;
-        fontFamily = cs.fontFamily || fontFamily;
-        fontSize = cs.fontSize || fontSize;
-        lineHeight = cs.lineHeight || lineHeight;
-        if (!svg) padCss = cs.padding || "16px";
-      } catch (_) {}
-      if (opts.padding != null && !svg) padCss = `${opts.padding}px`;
-
-      let w = 0;
-      let h = 0;
-      if (svg) {
-        try {
-          const bb = svg.getBBox?.();
-          if (bb && bb.width && bb.height) {
-            w = bb.width;
-            h = bb.height;
-          }
-        } catch (_) {}
-        if ((!w || !h) && typeof measureSvgSize === "function") {
-          const sz = measureSvgSize(svg);
-          w = sz.w;
-          h = sz.h;
-        }
-        if (!w || !h) {
-          const r = svg.getBoundingClientRect();
-          w = r.width;
-          h = r.height;
-        }
-      } else {
-        const r = el.getBoundingClientRect();
-        w = r.width;
-        h = r.height;
-      }
-      w = Math.max(1, Math.round(w));
-      h = Math.max(1, Math.round(h));
-
+      const label = opts.label || "截图超时，请重试";
+      const bg = resolveCaptureBg(el.closest("dialog") || el, mime);
+      const cs = getComputedStyle(el);
       const holder = document.createElement("div");
       holder.style.cssText =
-        `position:fixed;left:-100000px;top:0;pointer-events:none;margin:0;padding:${svg ? "0" : padCss};` +
-        `background:${bg};color:${color};font-family:${fontFamily};font-size:${fontSize};line-height:${lineHeight};` +
-        (svg ? `width:${w}px;height:${h}px;overflow:hidden;` : "display:inline-block;");
-      const clone = source.cloneNode(true);
+        `position:fixed;left:-100000px;top:0;pointer-events:none;margin:0;padding:${opts.padding ?? 16}px;` +
+        `background:${bg};color:${cs.color};font-family:${cs.fontFamily};font-size:${cs.fontSize};line-height:${cs.lineHeight};` +
+        "display:inline-block;";
+      const clone = el.cloneNode(true);
       clone.removeAttribute("hidden");
-      if (svg && clone.tagName && String(clone.tagName).toLowerCase() === "svg") {
-        clone.setAttribute("width", String(w));
-        clone.setAttribute("height", String(h));
-        clone.style.cssText =
-          "display:block;width:100%;height:100%;max-width:none;max-height:none;transform:none;margin:0;";
-      } else {
-        clone.style.cssText =
-          "position:static;transform:none;left:auto;top:auto;right:auto;bottom:auto;margin:0;max-width:none;max-height:none;display:block;";
-      }
-      inlineComputedStylesForCapture(source, clone);
+      clone.style.cssText =
+        "position:static;transform:none;left:auto;top:auto;right:auto;bottom:auto;margin:0;max-width:none;max-height:none;display:block;";
+      inlineComputedStylesForCapture(el, clone);
       holder.appendChild(clone);
       nonInertMountHost().appendChild(holder);
       try {
-        const label = opts.label || "截图超时，请重试";
-        // SVG/Mermaid：FO 更接近标签所见；表格/代码 HTML：FO 常丢边框背景却不抛错，必须先走非 FO
-        const foOrder = svg ? [true, false] : [false];
-        let lastErr = null;
-        for (const fo of foOrder) {
-          try {
-            return await runHtml2Canvas(holder, mime, scale, label, {
-              backgroundColor: bg,
-              foreignObjectRendering: fo,
-            });
-          } catch (err) {
-            lastErr = err;
-          }
-        }
-        throw lastErr || new Error(label);
+        // 必须非 FO：foreignObject 路径会丢边框背景却不报错
+        return await runHtml2Canvas(holder, mime, opts.scale || 2, label, { backgroundColor: bg, foreignObjectRendering: false });
       } finally {
         holder.remove();
       }
     }
 
+    /** 文档导出（Word / PDF / HTML / 长图）用：图表固定白底 */
     async function rasterizeSvgMarkupHtml2Canvas(svgMarkup, mime, scale = 2) {
-      const bg = resolveCaptureBg(document.documentElement, mime);
+      const bg = "#ffffff";
       const holder = document.createElement("div");
       holder.style.cssText =
         `position:fixed;left:-100000px;top:0;pointer-events:none;padding:16px;background:${bg};`;
@@ -9301,6 +9497,7 @@
     /**
      * 双击预览图片 / 图表角标「放大」→ 全屏预览。
      * 图表用活 SVG（可划词；空白处拖；滚轮缩放）；普通图片仍用 <img>。
+     * 下载格式跟预览走：图表下 SVG、图片下原文件，点「下载」直接落文件；表格 / 代码才有格式菜单。
      * lightbox 挂 body + html2canvas-ignore，不影响导出 PNG / 复制预览。
      */
     function bindPreviewImgLightbox() {
@@ -9334,46 +9531,22 @@
           `<details class="mdm-lightbox-dl" id="mdm-lightbox-dl">` +
           `<summary class="ghost-btn" id="mdm-lightbox-dl-sum">下载</summary>` +
           `<div class="mdm-lightbox-dl-menu" role="menu">` +
-          `<button type="button" data-fmt="src" id="mdm-lightbox-dl-src" hidden>原图</button>` +
-          `<button type="button" data-fmt="svg" id="mdm-lightbox-dl-svg">SVG</button>` +
-          `<button type="button" data-fmt="png">PNG</button>` +
-          `<button type="button" data-fmt="jpeg">JPEG</button>` +
-          `<button type="button" data-fmt="webp">WebP</button>` +
+          `<button type="button" data-fmt="png">PNG 图片</button>` +
+          `<button type="button" data-fmt="jpeg">JPEG 图片</button>` +
+          `<button type="button" data-fmt="webp">WebP 图片</button>` +
           `<button type="button" data-fmt="code" id="mdm-lightbox-dl-code" hidden>源码文件</button>` +
           `<button type="button" data-fmt="csv" id="mdm-lightbox-dl-csv" hidden>CSV</button>` +
           `<button type="button" data-fmt="table-html" id="mdm-lightbox-dl-table-html" hidden>HTML</button>` +
           `</div></details>` +
-          `</div></div>`;
+          `</div><p class="mdm-lightbox-toast" id="mdm-lightbox-toast" role="status" hidden></p></div>`;
         document.body.appendChild(dlg);
       }
 
       const stage = dlg.querySelector("#mdm-lightbox-stage");
       const imgEl = dlg.querySelector("#mdm-lightbox-img");
-      let svgHost = dlg.querySelector("#mdm-lightbox-svghost");
-      let codeHost = dlg.querySelector("#mdm-lightbox-codehost");
-      let tableHost = dlg.querySelector("#mdm-lightbox-tablehost");
-      if (stage && !svgHost) {
-        svgHost = document.createElement("div");
-        svgHost.id = "mdm-lightbox-svghost";
-        svgHost.className = "mdm-lightbox-svghost";
-        svgHost.hidden = true;
-        stage.appendChild(svgHost);
-      }
-      if (stage && !codeHost) {
-        codeHost = document.createElement("pre");
-        codeHost.id = "mdm-lightbox-codehost";
-        codeHost.className = "mdm-lightbox-codehost";
-        codeHost.hidden = true;
-        codeHost.innerHTML = "<code></code>";
-        stage.appendChild(codeHost);
-      }
-      if (stage && !tableHost) {
-        tableHost = document.createElement("div");
-        tableHost.id = "mdm-lightbox-tablehost";
-        tableHost.className = "mdm-lightbox-tablehost";
-        tableHost.hidden = true;
-        stage.appendChild(tableHost);
-      }
+      const svgHost = dlg.querySelector("#mdm-lightbox-svghost");
+      const codeHost = dlg.querySelector("#mdm-lightbox-codehost");
+      const tableHost = dlg.querySelector("#mdm-lightbox-tablehost");
       const cap = dlg.querySelector("#mdm-lightbox-cap");
       const pctEl = dlg.querySelector("#mdm-lightbox-zoom-pct");
       const closeBtn = dlg.querySelector("#mdm-lightbox-close");
@@ -9381,44 +9554,34 @@
       const zoomOutBtn = dlg.querySelector("#mdm-lightbox-zoom-out");
       const zoomResetBtn = dlg.querySelector("#mdm-lightbox-zoom-reset");
       const dlWrap = dlg.querySelector("#mdm-lightbox-dl");
-      const dlSvgBtn = dlg.querySelector("#mdm-lightbox-dl-svg");
-      let dlSrcBtn = dlg.querySelector("#mdm-lightbox-dl-src");
-      let dlCodeBtn = dlg.querySelector("#mdm-lightbox-dl-code");
-      let dlCsvBtn = dlg.querySelector("#mdm-lightbox-dl-csv");
-      let dlTableHtmlBtn = dlg.querySelector("#mdm-lightbox-dl-table-html");
-      const ensureDlBtn = (id, fmt, label, prepend) => {
-        let btn = dlg.querySelector(`#${id}`);
-        if (!btn && dlWrap) {
-          const menu = dlWrap.querySelector(".mdm-lightbox-dl-menu");
-          if (menu) {
-            btn = document.createElement("button");
-            btn.type = "button";
-            btn.id = id;
-            btn.setAttribute("data-fmt", fmt);
-            btn.hidden = true;
-            btn.textContent = label;
-            if (prepend && menu.firstChild) menu.insertBefore(btn, menu.firstChild);
-            else menu.appendChild(btn);
-          }
-        }
-        return btn;
+      const dlSum = dlg.querySelector("#mdm-lightbox-dl-sum");
+      const dlCodeBtn = dlg.querySelector("#mdm-lightbox-dl-code");
+      const dlCsvBtn = dlg.querySelector("#mdm-lightbox-dl-csv");
+      const dlTableHtmlBtn = dlg.querySelector("#mdm-lightbox-dl-table-html");
+      const tipEl = dlg.querySelector("#mdm-lightbox-toast");
+      const pageToast = toast;
+      let tipTimer = 0;
+      /** 弹层在浏览器顶层，页面 toast 会被盖住（失败了也看不到）：弹层开着时提示画在弹层里 */
+      const say = (msg) => {
+        if (!dlg.open) return pageToast(msg);
+        window.clearTimeout(tipTimer);
+        tipEl.textContent = msg;
+        tipEl.hidden = false;
+        tipTimer = window.setTimeout(() => {
+          tipEl.hidden = true;
+        }, 3200);
       };
-      dlSrcBtn = ensureDlBtn("mdm-lightbox-dl-src", "src", "原图", true) || dlSrcBtn;
-      dlCodeBtn = ensureDlBtn("mdm-lightbox-dl-code", "code", "源码文件") || dlCodeBtn;
-      dlCsvBtn = ensureDlBtn("mdm-lightbox-dl-csv", "csv", "CSV") || dlCsvBtn;
-      dlTableHtmlBtn = ensureDlBtn("mdm-lightbox-dl-table-html", "table-html", "HTML") || dlTableHtmlBtn;
-      if (!stage || !imgEl || !svgHost || !codeHost || !tableHost) return;
 
-      const view = { scale: 1, x: 0, y: 0, dragging: false, lastX: 0, lastY: 0 };
-      let objectUrlToRevoke = null;
+      const view = { scale: 1, min: 0.2, x: 0, y: 0, dragging: false, lastX: 0, lastY: 0 };
+      /** 放大中的图表容器；换主题时按它重取 */
+      let figureEl = null;
       let exportSvgMarkup = null;
+      let exportSvgName = "mermaid-chart.svg";
       let exportCodeText = "";
       let exportCodeExt = "txt";
       let exportTableEl = null;
-      let exportBaseName = "image";
-      let exportImgSrc = "";
-      let exportAssetRel = "";
-      let exportOrigName = "";
+      /** @type {{ src: string, path: string, name: string, vector?: boolean } | null} */
+      let exportImg = null;
       /** @type {"img"|"svg"|"code"|"table"} */
       let previewMode = "img";
       let lightboxExporting = false;
@@ -9473,49 +9636,26 @@
         if (pctEl) pctEl.textContent = `${Math.round(view.scale * 100)}%`;
       }
 
+      /** 整张可见为准：大图缩到舞台内，小图表 / 小表格放大到看得清；位图不硬拉大 */
       function fitImage() {
-        const sw = stage.clientWidth || 1;
-        const sh = stage.clientHeight || 1;
-        let nw = 1;
-        let nh = 1;
-        if (previewMode === "svg") {
-          const svg = svgHost.querySelector("svg");
-          if (svg) {
-            const sz = measureSvgSize(svg);
-            nw = sz.w;
-            nh = sz.h;
-          }
-        } else if (previewMode === "code") {
-          // 默认 100%：舞台可滚动；缩放留给按钮/滚轮
-          view.scale = 1;
-          view.x = 0;
-          view.y = 0;
-          try {
-            stage.scrollTop = 0;
-            stage.scrollLeft = 0;
-          } catch (_) {}
-          syncTransform();
-          return;
-        } else if (previewMode === "table") {
-          nw = Math.max(tableHost.scrollWidth || 1, sw * 0.9);
-          nh = Math.max(tableHost.scrollHeight || 1, sh * 0.4);
-          view.scale = Math.min(1.1, Math.max(0.5, Math.min(sw / nw, sh / nh) * 0.95));
-          view.x = 0;
-          view.y = 0;
-          syncTransform();
-          return;
-        } else {
-          nw = imgEl.naturalWidth || 1;
-          nh = imgEl.naturalHeight || 1;
-        }
-        view.scale = Math.min(1, sw / nw, sh / nh);
         view.x = 0;
         view.y = 0;
+        if (previewMode === "code") {
+          // 默认 100%：舞台可滚动；缩放留给按钮/滚轮
+          view.scale = 1;
+          stage.scrollTop = 0;
+          stage.scrollLeft = 0;
+        } else {
+          const el = activeLayer();
+          const max = previewMode === "table" ? 1.6 : previewMode === "svg" || exportImg?.vector ? 2.5 : 1;
+          view.scale = F.fitScale(stage.clientWidth, stage.clientHeight, el.offsetWidth, el.offsetHeight, max);
+        }
+        view.min = Math.min(0.2, view.scale);
         syncTransform();
       }
 
       function clampScale(next) {
-        return Math.min(8, Math.max(0.2, next));
+        return Math.min(8, Math.max(view.min, next));
       }
 
       function zoomAt(clientX, clientY, nextScale) {
@@ -9537,58 +9677,20 @@
         syncTransform();
       }
 
-      function syncDownloadUi() {
-        const isCode = previewMode === "code";
-        const isTable = previewMode === "table";
-        const isImg = previewMode === "img";
-        if (dlSrcBtn) dlSrcBtn.hidden = !isImg;
-        if (dlSvgBtn) dlSvgBtn.hidden = !exportSvgMarkup || isCode || isTable;
-        if (dlCodeBtn) dlCodeBtn.hidden = !isCode;
-        if (dlCsvBtn) dlCsvBtn.hidden = !isTable;
-        if (dlTableHtmlBtn) dlTableHtmlBtn.hidden = !isTable;
-        // 代码/表格放大后也可下 PNG/JPEG/WebP（html2canvas）
-        dlWrap?.querySelectorAll('button[data-fmt="png"],button[data-fmt="jpeg"],button[data-fmt="webp"]').forEach((b) => {
-          b.hidden = false;
-        });
-        if (dlWrap) {
-          dlWrap.open = false;
-        }
-      }
+      /** 图表、图片只有一种格式：按钮写明格式，点了直接下 */
+      const isDirect = () => previewMode === "svg" || previewMode === "img";
 
-      /** 当前放大图 → Blob：优先 assets 库内读；再 blob:/data:/http(s)；最后 canvas */
-      async function materializeLightboxImageBlob() {
-        if (exportAssetRel) {
-          try {
-            return await readAssetBlob(exportAssetRel);
-          } catch (_) {}
-        }
-        const src = String(exportImgSrc || imgEl.currentSrc || imgEl.src || "").trim();
-        if (/^(blob:|data:)/i.test(src)) {
-          const res = await fetch(src);
-          if (!res.ok) throw new Error(`读取失败 HTTP ${res.status}`);
-          return await res.blob();
-        }
-        if (src && src !== window.location.href) {
-          try {
-            const res = await fetch(src);
-            if (res.ok) return await res.blob();
-          } catch (_) {}
-        }
-        if (imgEl.naturalWidth) {
-          const b = await rasterizeImgElement(imgEl, "image/png", 1);
-          if (b) return b;
-        }
-        throw new Error("无法读取当前图片（blob / data / assets）");
+      function syncDownloadUi(ext) {
+        dlSum.textContent = isDirect() ? `下载 ${(ext || (previewMode === "svg" ? "svg" : "原图")).toUpperCase()}` : "下载";
+        dlCodeBtn.hidden = previewMode !== "code";
+        dlCsvBtn.hidden = previewMode !== "table";
+        dlTableHtmlBtn.hidden = previewMode !== "table";
+        dlWrap.open = false;
       }
 
       /** 代码/表格宿主 → 位图（对齐 lightbox 所见主题/字号/背景，勿强制白底黑字） */
       async function rasterizeLightboxDom(el, mime, scale = 2) {
-        return captureLightboxVisual(el, mime, {
-          scale,
-          stageEl: stage,
-          padding: 16,
-          label: "截图超时，请重试",
-        });
+        return captureLightboxVisual(el, mime, { scale, padding: 16, label: "截图超时，请重试" });
       }
 
       function showModal() {
@@ -9604,6 +9706,7 @@
       function resetLightboxContent() {
         mermaidOpenToken += 1; // 取消进行中的「打开图表」灌入
         lightboxExporting = false;
+        tipEl.hidden = true;
         setLightboxExportUi(false);
         imgEl.removeAttribute("src");
         imgEl.alt = "";
@@ -9616,18 +9719,12 @@
         tableHost.hidden = true;
         tableHost.innerHTML = "";
         if (cap) cap.textContent = "";
-        if (objectUrlToRevoke) {
-          URL.revokeObjectURL(objectUrlToRevoke);
-          objectUrlToRevoke = null;
-        }
+        figureEl = null;
         exportSvgMarkup = null;
         exportCodeText = "";
         exportCodeExt = "txt";
         exportTableEl = null;
-        exportBaseName = "image";
-        exportImgSrc = "";
-        exportAssetRel = "";
-        exportOrigName = "";
+        exportImg = null;
         previewMode = "img";
         stage.classList.remove("is-code-mode", "is-table-mode");
         syncDownloadUi();
@@ -9649,111 +9746,71 @@
         resetLightboxContent();
       }
 
-      function openPreview(src, alt, opts = {}) {
-        if (!src) return;
+      /** 各模式打开前的公共清场 */
+      function beginPreview(mode) {
         document.querySelectorAll(".mdm-imgtools").forEach((n) => n.remove());
-        if (objectUrlToRevoke) {
-          URL.revokeObjectURL(objectUrlToRevoke);
-          objectUrlToRevoke = null;
-        }
-        if (opts.objectUrl) objectUrlToRevoke = opts.objectUrl;
-        exportSvgMarkup = opts.svgMarkup || null;
-        exportCodeText = "";
-        exportTableEl = null;
-        exportBaseName = String(opts.baseName || "image").replace(/[^\w\u4e00-\u9fff.-]+/g, "_") || "image";
-        exportImgSrc = String(src || "");
-        exportAssetRel = String(opts.assetRel || "");
-        exportOrigName =
-          String(opts.fileName || "").replace(/[^\w\u4e00-\u9fff.-]+/g, "_") ||
-          (typeof MP.guessImageDownloadName === "function"
-            ? MP.guessImageDownloadName(exportImgSrc, `${exportBaseName}.png`)
-            : `${exportBaseName}.png`);
-        previewMode = "img";
-        stage.classList.remove("is-code-mode", "is-table-mode");
-        svgHost.innerHTML = "";
-        svgHost.hidden = true;
-        codeHost.hidden = true;
-        tableHost.hidden = true;
-        tableHost.innerHTML = "";
-        imgEl.hidden = false;
-        syncDownloadUi();
-        view.scale = 1;
-        view.x = 0;
-        view.y = 0;
+        if (!dlg.open) resetLightboxContent();
+        previewMode = mode;
+        stage.classList.toggle("is-code-mode", mode === "code");
+        stage.classList.toggle("is-table-mode", mode === "table");
+        imgEl.hidden = mode !== "img";
+        svgHost.hidden = mode !== "svg";
+        codeHost.hidden = mode !== "code";
+        tableHost.hidden = mode !== "table";
         view.dragging = false;
         syncStageCursor(false);
-        imgEl.onload = () => fitImage();
-        imgEl.onerror = () => {
-          toast("图片无法放大预览");
-          closePreview();
+        syncDownloadUi();
+      }
+
+      /** @param {{ src: string, path?: string, name?: string, alt?: string }} info */
+      function openPreview(info) {
+        beginPreview("img");
+        exportImg = info;
+        imgEl.onload = () => {
+          imgEl.style.background = F.plateForImage(imgEl);
+          fitImage();
         };
-        imgEl.src = src;
-        imgEl.alt = alt || "";
-        if (cap) cap.textContent = alt || "图片预览 · 滚轮缩放 · 拖拽平移 · 可下载原图/图片";
+        imgEl.onerror = () => {
+          closePreview();
+          say("图片无法放大预览");
+        };
+        imgEl.src = info.src;
+        imgEl.alt = info.alt || "";
+        if (cap) cap.textContent = info.alt || "图片预览 · 滚轮缩放 · 拖拽平移 · 下载为原文件";
         showModal();
-        if (imgEl.complete && imgEl.naturalWidth) fitImage();
+        // 按钮上写明会下到什么格式
+        readImageFile(info)
+          .then(async (blob) => {
+            const ext = await F.imageExtOfBlob(blob);
+            if (exportImg !== info) return;
+            info.vector = ext === "svg";
+            syncDownloadUi(ext);
+            if (info.vector && imgEl.naturalWidth) fitImage();
+          })
+          .catch(() => {});
       }
 
       /** 先弹出壳，避免大图同步序列化卡住点击 */
       function openSvgPreviewShell() {
-        document.querySelectorAll(".mdm-imgtools").forEach((n) => n.remove());
-        if (objectUrlToRevoke) {
-          URL.revokeObjectURL(objectUrlToRevoke);
-          objectUrlToRevoke = null;
-        }
-        exportSvgMarkup = null;
-        exportCodeText = "";
-        exportTableEl = null;
-        exportBaseName = "mermaid-chart";
-        exportImgSrc = "";
-        exportAssetRel = "";
-        exportOrigName = "";
-        previewMode = "svg";
-        stage.classList.remove("is-code-mode", "is-table-mode");
-        imgEl.removeAttribute("src");
-        imgEl.alt = "";
-        imgEl.hidden = true;
-        codeHost.hidden = true;
-        tableHost.hidden = true;
-        tableHost.innerHTML = "";
-        svgHost.hidden = false;
-        svgHost.innerHTML = "";
-        syncDownloadUi();
-        view.scale = 1;
-        view.x = 0;
-        view.y = 0;
-        view.dragging = false;
-        syncStageCursor(false);
+        beginPreview("svg");
         if (cap) cap.textContent = "正在打开图表…";
         showModal();
       }
 
-      function fillSvgPreview(markup, alt) {
-        if (!markup) return;
-        exportSvgMarkup = markup;
-        exportCodeText = "";
-        exportTableEl = null;
-        exportBaseName = "mermaid-chart";
-        exportImgSrc = "";
-        exportAssetRel = "";
-        exportOrigName = "";
-        previewMode = "svg";
-        stage.classList.remove("is-code-mode", "is-table-mode");
-        imgEl.hidden = true;
-        codeHost.hidden = true;
-        tableHost.hidden = true;
-        tableHost.innerHTML = "";
-        svgHost.hidden = false;
-        svgHost.innerHTML = markup;
-        syncDownloadUi();
-        view.scale = 1;
-        view.x = 0;
-        view.y = 0;
-        view.dragging = false;
-        syncStageCursor(false);
-        if (cap) cap.textContent = alt || SVG_PREVIEW_CAP;
-        fitImage();
+      /** 放大与下载用同一份标记：自带不透明主题底，下到的就是看到的 */
+      function fillSvgPreview(figure) {
+        figureEl = figure;
+        exportSvgMarkup = F.svgForExport(figure.querySelector("svg"));
+        exportSvgName = figureFileName(figure);
+        svgHost.innerHTML = MP.stripXmlDeclaration(exportSvgMarkup);
       }
+
+      /** 弹层开着时换了主题：图表按新主题重取，图片重配底色 */
+      refreshLightbox = () => {
+        if (!dlg.open) return;
+        if (previewMode === "svg" && figureEl?.isConnected) fillSvgPreview(figureEl);
+        else if (previewMode === "img" && imgEl.naturalWidth) imgEl.style.background = F.plateForImage(imgEl);
+      };
 
       function openCodeLightbox(pre) {
         const text = codeBlockPlainText(pre);
@@ -9761,25 +9818,9 @@
           toast("代码为空");
           return;
         }
-        document.querySelectorAll(".mdm-imgtools").forEach((n) => n.remove());
-        exportSvgMarkup = null;
+        beginPreview("code");
         exportCodeText = text;
-        exportCodeExt = codeBlockExt(pre);
-        exportTableEl = null;
-        exportBaseName = `code`;
-        exportImgSrc = "";
-        exportAssetRel = "";
-        exportOrigName = "";
-        previewMode = "code";
-        stage.classList.add("is-code-mode");
-        stage.classList.remove("is-table-mode");
-        imgEl.hidden = true;
-        imgEl.removeAttribute("src");
-        svgHost.hidden = true;
-        svgHost.innerHTML = "";
-        tableHost.hidden = true;
-        tableHost.innerHTML = "";
-        codeHost.hidden = false;
+        exportCodeExt = F.codeExt(pre.querySelector("code")?.className);
         const codeEl = codeHost.querySelector("code") || codeHost;
         // 保留预览高亮：克隆源 code 的 HTML；无则纯文本；确保带 hljs 以吃主题色
         const srcCode = pre.querySelector("code");
@@ -9792,12 +9833,6 @@
           const cls = String(srcCode?.className || "");
           codeEl.className = /\bhljs\b/.test(cls) ? cls : `hljs ${cls}`.trim();
         }
-        syncDownloadUi();
-        view.scale = 1;
-        view.x = 0;
-        view.y = 0;
-        view.dragging = false;
-        syncStageCursor(false);
         if (cap) cap.textContent = CODE_PREVIEW_CAP;
         showModal();
         window.requestAnimationFrame(() => fitImage());
@@ -9808,33 +9843,10 @@
           toast("表格为空");
           return;
         }
-        document.querySelectorAll(".mdm-imgtools").forEach((n) => n.remove());
-        exportSvgMarkup = null;
-        exportCodeText = "";
+        beginPreview("table");
         exportTableEl = table;
-        exportBaseName = "table";
-        exportImgSrc = "";
-        exportAssetRel = "";
-        exportOrigName = "";
-        previewMode = "table";
-        stage.classList.add("is-table-mode");
-        stage.classList.remove("is-code-mode");
-        imgEl.hidden = true;
-        imgEl.removeAttribute("src");
-        svgHost.hidden = true;
-        svgHost.innerHTML = "";
-        codeHost.hidden = true;
-        tableHost.hidden = false;
         tableHost.innerHTML = "";
-        const clone = table.cloneNode(true);
-        clone.querySelectorAll(".mdm-table-toolbar").forEach((n) => n.remove());
-        tableHost.appendChild(clone);
-        syncDownloadUi();
-        view.scale = 1;
-        view.x = 0;
-        view.y = 0;
-        view.dragging = false;
-        syncStageCursor(false);
+        tableHost.appendChild(F.plainTable(table));
         if (cap) cap.textContent = TABLE_PREVIEW_CAP;
         showModal();
         window.requestAnimationFrame(() => fitImage());
@@ -9849,17 +9861,14 @@
           toast("图表尚未渲染");
           return;
         }
-        const token = ++mermaidOpenToken;
         openSvgPreviewShell();
+        const token = ++mermaidOpenToken; // 要在清场之后取号，清场会作废旧号
         const finish = () => {
           if (token !== mermaidOpenToken || !dlg.open) return;
           try {
-            let markup = mermaidExportCache.get(div);
-            if (!markup) {
-              markup = mermaidSvgForExport(svg);
-              mermaidExportCache.set(div, markup);
-            }
-            fillSvgPreview(markup, SVG_PREVIEW_CAP);
+            fillSvgPreview(div);
+            if (cap) cap.textContent = SVG_PREVIEW_CAP;
+            fitImage();
           } catch (err) {
             toast(`无法打开图表：${err.message || err}`);
             closePreview();
@@ -9871,156 +9880,56 @@
         });
       }
 
-      function setLightboxExportUi(busy, label) {
-        const sum = dlWrap?.querySelector("summary");
-        const buttons = dlWrap?.querySelectorAll(".mdm-lightbox-dl-menu button");
-        if (sum) {
-          sum.textContent = busy ? label || "导出中…" : "下载";
-          sum.setAttribute("aria-busy", busy ? "true" : "false");
-        }
-        buttons?.forEach((b) => {
+      function setLightboxExportUi(busy) {
+        dlSum.setAttribute("aria-busy", busy ? "true" : "false");
+        dlWrap.querySelectorAll("button").forEach((b) => {
           b.disabled = Boolean(busy);
         });
-        if (dlWrap && busy) dlWrap.open = true;
+        if (busy) dlSum.textContent = "导出中…";
+        else if (dlSum.textContent === "导出中…") dlSum.textContent = "下载";
       }
 
       async function exportLightbox(fmt) {
         if (lightboxExporting) {
-          toast("正在导出，请稍候…");
+          say("正在导出，请稍候…");
           return;
         }
-        // 关闭弹层会清空 exportSvgMarkup；异步导出前先快照，避免下到一半被 reset
-        const markupSnapshot = exportSvgMarkup;
-        const codeSnapshot = exportCodeText;
-        const codeExt = exportCodeExt || "txt";
+        // 关闭弹层会清空这些；异步导出前先快照，避免下到一半被 reset
+        const mode = previewMode;
+        const image = exportImg;
+        const code = { text: exportCodeText, ext: exportCodeExt || "txt" };
+        const srcTable = exportTableEl;
         try {
-          if (fmt === "src" || (fmt === "original" && previewMode === "img")) {
+          if (mode === "svg") {
+            if (!exportSvgMarkup) return say("图表还没画好，稍等一下");
+            downloadBlob(new Blob([exportSvgMarkup], { type: "image/svg+xml;charset=utf-8" }), exportSvgName);
+            say(`已下载 ${exportSvgName}`);
+          } else if (mode === "img") {
             lightboxExporting = true;
-            setLightboxExportUi(true, "下载中…");
-            const blob = await materializeLightboxImageBlob();
-            const name = exportOrigName || `${exportBaseName || "image"}.png`;
+            say(`已下载 ${await saveImageFile(image)}`);
+          } else if (fmt === "code") {
+            const name = `code.${code.ext}`;
+            downloadBlob(new Blob([code.text], { type: "text/plain;charset=utf-8" }), name);
+            say(`已下载 ${name}`);
+          } else if (fmt === "csv") {
+            downloadBlob(new Blob(["\ufeff" + F.tableCsv(srcTable)], { type: "text/csv;charset=utf-8" }), "table.csv");
+            say("已下载 table.csv");
+          } else if (fmt === "table-html") {
+            downloadBlob(new Blob([await F.tableHtml(srcTable, KATEX_BASE)], { type: "text/html;charset=utf-8" }), "table.html");
+            say("已下载 table.html");
+          } else {
+            // 表格 / 代码是网页内容，没有「原格式」，才截成图片（scale:2 可能要几秒，先给反馈）
+            const name = `${mode}.${fmt === "jpeg" ? "jpg" : fmt}`;
+            lightboxExporting = true;
+            setLightboxExportUi(true);
+            say("正在导出高清图，大图可能需要几秒…");
+            const blob = await rasterizeLightboxDom(mode === "code" ? codeHost : tableHost, `image/${fmt}`);
             downloadBlob(blob, name);
-            toast(`已下载 ${name}`);
-            if (dlWrap) dlWrap.open = false;
-            return;
+            say(`已下载 ${name}`);
           }
-          if (fmt === "code" || (previewMode === "code" && (fmt === "txt" || fmt === "code"))) {
-            if (!codeSnapshot.trim()) {
-              toast("代码为空");
-              return;
-            }
-            const name = `${exportBaseName || "code"}.${codeExt}`;
-            downloadBlob(new Blob([codeSnapshot], { type: "text/plain;charset=utf-8" }), name);
-            toast(`已下载 ${name}`);
-            if (dlWrap) dlWrap.open = false;
-            return;
-          }
-          if (fmt === "csv" || fmt === "table-html") {
-            const srcTable = exportTableEl || tableHost.querySelector("table");
-            if (!srcTable) {
-              toast("表格为空");
-              return;
-            }
-            if (fmt === "csv") {
-              const csv = tableToCsv(srcTable);
-              downloadBlob(new Blob(["\ufeff" + csv], { type: "text/csv;charset=utf-8" }), "table.csv");
-              toast("已下载 table.csv");
-            } else {
-              downloadBlob(
-                new Blob([tableToHtmlSnippet(srcTable)], { type: "text/html;charset=utf-8" }),
-                "table.html"
-              );
-              toast("已下载 table.html");
-            }
-            if (dlWrap) dlWrap.open = false;
-            return;
-          }
-          if (fmt === "svg") {
-            if (!markupSnapshot) {
-              toast("当前预览无 SVG");
-              return;
-            }
-            const name = `${exportBaseName || "image"}.svg`;
-            downloadBlob(new Blob([markupSnapshot], { type: "image/svg+xml;charset=utf-8" }), name);
-            toast(`已下载 ${name}`);
-            if (dlWrap) dlWrap.open = false;
-            return;
-          }
-          const ext = fmt === "jpeg" ? "jpg" : fmt;
-          const name = `${exportBaseName || (previewMode === "code" ? "code" : previewMode === "table" ? "table" : previewMode === "svg" ? "mermaid-chart" : "image")}.${ext}`;
-          const mime = fmt === "jpeg" ? "image/jpeg" : fmt === "webp" ? "image/webp" : "image/png";
-          // 直接 blob 下载：弹层内另开系统保存框易失败/取消后像「无法下载」
-          lightboxExporting = true;
-          setLightboxExportUi(true, "导出中…");
-          // 最佳质量（scale:2）可能要几秒：立刻给反馈，避免以为卡死
-          toast("正在导出高清图，大图可能需要几秒…");
-          let blob = null;
-          if (markupSnapshot || previewMode === "svg") {
-            let lastErr = null;
-            // 1) 克隆 lightbox 所见再截（保留主题/背景/FO 字色；勿改活节点 transform）
-            if (previewMode === "svg" && svgHost && !svgHost.hidden && svgHost.querySelector("svg")) {
-              try {
-                blob = await captureLightboxVisual(svgHost, mime, {
-                  scale: 2,
-                  stageEl: stage,
-                  padding: 16,
-                  label: "图表截图超时，请重试或改下 SVG",
-                });
-              } catch (err) {
-                lastErr = err;
-                blob = null;
-              }
-            }
-            // 2) 离屏灌 markup 再截（须 suspend dialog 的 html2canvas-ignore）
-            if (!blob && markupSnapshot) {
-              try {
-                blob = await rasterizeSvgMarkupHtml2Canvas(markupSnapshot, mime);
-              } catch (err) {
-                lastErr = err;
-                blob = null;
-              }
-            }
-            // 3) dataURL→img→canvas（无 foreignObject 的图可用）
-            if (!blob && markupSnapshot) {
-              try {
-                blob = await withExportTimeout(
-                  rasterizeSvgMarkup(markupSnapshot, mime),
-                  12000,
-                  "SVG 栅格化超时"
-                );
-              } catch (err2) {
-                lastErr = err2;
-                blob = null;
-              }
-            }
-            if (!blob) {
-              throw lastErr || new Error("图表无法导出为图片");
-            }
-          } else if (previewMode === "code" || previewMode === "table") {
-            const layer = previewMode === "code" ? codeHost : tableHost;
-            blob = await rasterizeLightboxDom(layer, mime);
-          } else if (previewMode === "img") {
-            try {
-              if (imgEl.naturalWidth) blob = await rasterizeImgElement(imgEl, mime);
-            } catch (_) {
-              blob = null;
-            }
-            // canvas 污染/失败时：仍落原图文件（扩展名跟 mime 走）
-            if (!blob) {
-              const raw = await materializeLightboxImageBlob();
-              if (fmt === "png" || fmt === "jpeg" || fmt === "webp") {
-                blob = raw;
-              }
-            }
-          } else if (imgEl.naturalWidth) {
-            blob = await rasterizeImgElement(imgEl, mime);
-          }
-          if (!blob) throw new Error("浏览器无法编码该格式");
-          downloadBlob(blob, name);
-          toast(`已下载 ${name}`);
-          if (dlWrap) dlWrap.open = false;
+          dlWrap.open = false;
         } catch (err) {
-          toast(`下载失败：${err.message || err}`);
+          say(`下载失败：${err.message || err}`);
         } finally {
           lightboxExporting = false;
           setLightboxExportUi(false);
@@ -10047,13 +9956,9 @@
             return;
           }
           try {
-            let markup = mermaidExportCache.get(div);
-            if (!markup) {
-              markup = mermaidSvgForExport(svg);
-              mermaidExportCache.set(div, markup);
-            }
-            downloadBlob(new Blob([markup], { type: "image/svg+xml;charset=utf-8" }), "mermaid-chart.svg");
-            toast("已下载 mermaid-chart.svg");
+            const name = figureFileName(div);
+            downloadBlob(new Blob([F.svgForExport(svg)], { type: "image/svg+xml;charset=utf-8" }), name);
+            toast(`已下载 ${name}`);
           } catch (err) {
             toast(`下载失败：${err.message || err}`);
           }
@@ -10065,21 +9970,15 @@
         if (!img || !els.preview.contains(img)) return;
         if (img.classList.contains("mdm-img-missing")) return;
         if (img.closest?.(".mdm-mermaid")) return;
-        const src = img.currentSrc || img.src || "";
-        if (!src || src === window.location.href) return;
         e.preventDefault();
         e.stopPropagation();
-        const rel = img.getAttribute("data-mdm-asset") || "";
-        const file = (rel.split("/").pop() || "").trim();
-        const base =
-          (file.replace(/\.[^.]+$/, "") || img.getAttribute("alt") || "image")
-            .replace(/[^\w\u4e00-\u9fff.-]+/g, "_") || "image";
-        openPreview(src, img.getAttribute("alt") || "", {
-          baseName: base,
-          assetRel: rel,
-          fileName: file || undefined,
-        });
+        openImageLightbox(img);
       });
+      openImageLightbox = (img) => {
+        const info = previewImageInfo(img);
+        if (info) openPreview(info);
+        else toast("图片无法放大预览");
+      };
 
       closeBtn?.addEventListener("click", (e) => {
         e.preventDefault();
@@ -10092,9 +9991,10 @@
         e.preventDefault();
         closePreview();
       });
-      // 仅 dlg.close()（未走 closePreview）时也复位，避免图表→图片模式串台
+      // 仅 dlg.close()（未走 closePreview）时也复位，避免图表→图片模式串台。
+      // 这个事件是异步的：期间若已打开下一张，不能把新内容清掉
       dlg.addEventListener("close", () => {
-        resetLightboxContent();
+        if (!dlg.open) resetLightboxContent();
       });
 
       zoomInBtn?.addEventListener("click", () => {
@@ -10107,6 +10007,11 @@
       });
       zoomResetBtn?.addEventListener("click", fitImage);
 
+      dlSum?.addEventListener("click", (e) => {
+        if (!isDirect()) return;
+        e.preventDefault();
+        void exportLightbox("");
+      });
       dlWrap?.querySelector(".mdm-lightbox-dl-menu")?.addEventListener("click", (e) => {
         const b = e.target.closest?.("button[data-fmt]");
         if (!b) return;
@@ -10175,9 +10080,59 @@
         if (previewMode === "svg" && isSvgTextTarget(e.target)) return;
         if (previewMode === "code" || previewMode === "table") return;
         e.preventDefault();
-        if (view.scale > 1.05) fitImage();
+        if (view.x || view.y || view.scale > 1.05) fitImage();
         else zoomAt(e.clientX, e.clientY, clampScale(Math.max(view.scale * 1.8, 1.5)));
       });
+    }
+
+    let openImageLightbox = () => {};
+    let refreshLightbox = () => {};
+    const figureFileName = (div) => (div.classList.contains("mdm-svg-figure") ? "image.svg" : "mermaid-chart.svg");
+
+    /** 预览图 → 来源与文件名；缺失或空地址返回 null */
+    function previewImageInfo(img) {
+      const src = img?.currentSrc || img?.src || "";
+      if (!src || src === window.location.href || img.classList.contains("mdm-img-missing")) return null;
+      const path = img.getAttribute("data-mdm-asset") || "";
+      const alt = img.getAttribute("alt") || "";
+      const url = /^https?:/i.test(src) ? new URL(src).pathname : "";
+      return { src, path, alt, name: MP.baseOfPath(MP.decodeRef(path || url)) || alt || "image" };
+    }
+
+    /** 图片原文件字节：库内资源直接读文件，其余按地址取 */
+    async function readImageFile({ src, path }) {
+      if (path) {
+        try {
+          return await readAssetBlob(path);
+        } catch (_) {
+          /* 刚被移走：退回页面里那份 */
+        }
+      }
+      return F.fetchImageBlob(src);
+    }
+
+    /** 原格式落盘：原字节 + 按文件头认出的真实扩展名；外站不许读取时改为新标签打开 */
+    async function saveImageFile(info) {
+      try {
+        const blob = await readImageFile(info);
+        const name = F.imageFileName(info.name, await F.imageExtOfBlob(blob));
+        downloadBlob(blob, name);
+        return name;
+      } catch (err) {
+        if (err?.code !== "CORS") throw err;
+        window.open(info.src, "_blank", "noopener");
+        throw new Error("外站图片不允许网页直接保存，已在新标签打开，请右键另存");
+      }
+    }
+
+    async function downloadPreviewImage(img) {
+      const info = previewImageInfo(img);
+      if (!info) return toast("图片无法下载");
+      try {
+        toast(`已下载 ${await saveImageFile(info)}`);
+      } catch (err) {
+        toast(`下载失败：${err.message || err}`);
+      }
     }
 
     bindPreviewImgLightbox();
@@ -10190,6 +10145,8 @@
         for (const [rel, url] of assetUrlCache) inv.set(url, rel);
         const clone = els.preview.cloneNode(true);
         clone.querySelectorAll("a[data-mdm-open]").forEach((a) => a.removeAttribute("href"));
+        // 「放大 / 下载 / 复制」按钮不是正文，别一起粘出去
+        clone.querySelectorAll("[data-html2canvas-ignore], .mdm-chart-note, .mdm-mermaid-err-tip").forEach((n) => n.remove());
         let mediaN = 0;
         for (const el of clone.querySelectorAll("img[src],video[src],audio[src],source[src]")) {
           const src = el.getAttribute("src") || "";
@@ -10290,10 +10247,14 @@
       });
     }
 
-    // restore dir handle
+    // 启动恢复：上次用哪种存储就回到哪种（切到本地存储后刷新，不能又跳回旧文件夹）
     (async () => {
+      let prefer = "";
       try {
-        const handle = await idbGet("kv", DIR_KEY);
+        prefer = localStorage.getItem(MODE_KEY) || "";
+      } catch (_) {}
+      try {
+        const handle = prefer === "idb" ? null : await idbGet("kv", DIR_KEY);
         if (handle) {
           state.dirHandle = handle;
           state.mode = "dir";
@@ -10302,29 +10263,30 @@
             await initAfterStorage(handle.name);
             return;
           }
-          els.dirLabel && (els.dirLabel.textContent = `存储：${handle.name}（需重新授权）`);
-          els.pickDir && (els.pickDir.textContent = "重新连接文件夹");
+        } else if (await idbGet("kv", "index")) {
+          state.mode = "idb";
+          await initAfterStorage(IDB_LABEL);
+          return;
         }
-      } catch (_) {}
-      // 没有文件夹句柄：若本地存储（IndexedDB）里已有库，自动恢复本地存储模式
-      if (!state.dirHandle) {
-        try {
-          const idbIdx = await idbGet("kv", "index");
-          if (idbIdx) {
-            state.mode = "idb";
-            await initAfterStorage("浏览器本地存储");
-            return;
-          }
-        } catch (_) {}
+      } catch (err) {
+        setErr(`打开上次的库失败：${err.message || err}`);
       }
-      // 未绑定目录：显示上次缓存索引（若有），等用户选择
+      // 还没连上：先显示上次的列表；点文档或「重新连接」时再要权限
       const cached = readIndexRaw();
       if (cached) {
-          state.index = ensureDefaultTagInIndex(cached);
-          state.index.items = state.index.items || [];
+        state.index = ensureDefaultTagInIndex(cached);
+        state.index.items = state.index.items || [];
         els.layout && (els.layout.hidden = false);
-        els.dirLabel && (els.dirLabel.textContent = "存储：未连接（点「选择文件夹」）");
         renderSidebar();
+      }
+      if (state.dirHandle) {
+        els.dirLabel && (els.dirLabel.textContent = `存储：${state.dirHandle.name}（浏览器需要重新授权，点文档或左侧按钮即可）`);
+        if (els.pickDir) {
+          els.pickDir.textContent = "重新连接文件夹";
+          els.pickDir.title = `继续使用「${state.dirHandle.name}」；要换文件夹，连接后用「工具 → 更换文件夹」`;
+        }
+      } else if (cached) {
+        els.dirLabel && (els.dirLabel.textContent = "存储：未连接（点「选择文件夹」）");
       }
     })();
 

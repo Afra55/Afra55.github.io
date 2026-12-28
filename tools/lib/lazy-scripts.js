@@ -80,6 +80,7 @@
     },
     mdext: { src: "./vendor/mdext/mdext.js", probe: () => typeof globalThis.markdownItExtras === "object" },
     mdmpure: { src: "./lib/mdm-pure.js", probe: () => typeof globalThis.DevToolsMdmPure === "object" },
+    mdfigure: { src: "./lib/md-figure.js", probe: () => typeof globalThis.DevToolsMdFigure === "object" },
     docquality: {
       src: "./lib/doc-quality-router.js",
       probe: () => typeof globalThis.DevToolsDocQualityRouter === "object",
@@ -227,7 +228,7 @@
     giftest: ["omggif"],
     dateremind: ["solarlunar"],
     ipgeo: ["leaflet"],
-    mdm: ["markdownit", "purify", "hljs", "cm6", "mdext", "mdmpure", "docquality", "pandocprogress"],
+    mdm: ["markdownit", "purify", "hljs", "cm6", "mdext", "mdmpure", "mdfigure", "docquality", "pandocprogress"],
     docfmt: ["docquality", "pandocprogress"],
     enspeak: ["enspeakfill"],
   };

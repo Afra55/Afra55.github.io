@@ -2,7 +2,6 @@
 
 /**
  * 表格/代码栅格导出须带边框与单元格背景（对齐 lightbox），勿只剩文字。
- * SVG 下载与 FO 路径勿改坏。
  */
 const assert = require("assert");
 const fs = require("fs");
@@ -41,29 +40,26 @@ t("MDM：inlineComputedStyles 用 border longhand + background-color", () => {
   assert.ok(fn.includes('sides = ["top", "right", "bottom", "left"]') || fn.includes('"top"'));
 });
 
-t("MDM：表格 HTML 捕获优先非 FO；SVG 仍可 FO", () => {
+t("MDM：表格 HTML 捕获只走非 FO", () => {
   const cap = sliceFn(
     mdm,
     "async function captureLightboxVisual",
     "async function rasterizeSvgMarkupHtml2Canvas"
   );
-  assert.ok(/svg\s*\?\s*\[\s*true\s*,\s*false\s*\]\s*:\s*\[\s*false\s*\]/.test(cap));
+  assert.ok(cap.includes("foreignObjectRendering: false"));
   assert.ok(cap.includes("inlineComputedStylesForCapture"));
 });
 
-t("MDM：表格导出仍走 rasterizeLightboxDom→capture；SVG 同步下载保留", () => {
+t("MDM：表格导出走 rasterizeLightboxDom→capture", () => {
   const exp = sliceFn(
     mdm,
     "async function exportLightbox",
     'els.preview.addEventListener("click"'
   );
-  assert.ok(exp.includes("previewMode === \"table\""));
-  assert.ok(exp.includes("rasterizeLightboxDom(layer"));
-  assert.ok(exp.includes('fmt === "svg"'));
-  assert.ok(exp.includes("image/svg+xml"));
+  assert.ok(/rasterizeLightboxDom\(mode === "code" \? codeHost : tableHost/.test(exp));
 });
 
-t("mdread：表格 inline longhand；HTML 非 FO；SVG 可 FO", () => {
+t("mdread：表格 inline longhand；只走非 FO", () => {
   const inline = sliceFn(
     mdread,
     "function inlineComputedStylesForCapture",
@@ -76,7 +72,7 @@ t("mdread：表格 inline longhand；HTML 非 FO；SVG 可 FO", () => {
     "async function rasterizeDomAsImage",
     "function isSvgTextTarget"
   );
-  assert.ok(/isSvg\s*\?\s*\[\s*true\s*,\s*false\s*\]\s*:\s*\[\s*false\s*\]/.test(rast));
+  assert.ok(rast.includes("foreignObjectRendering: false"));
   assert.ok(rast.includes("inlineComputedStylesForCapture"));
 });
 

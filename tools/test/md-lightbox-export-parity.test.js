@@ -1,7 +1,7 @@
 "use strict";
 
 /**
- * 放大预览导出 PNG 须与 lightbox 所见对齐（背景/主题/FO），勿强制白底或改坏活节点定位。
+ * 下到的必须就是放大看到的：图表用同一份 SVG 标记；表格 / 代码截图对齐背景与主题，勿强制白底。
  */
 const assert = require("assert");
 const fs = require("fs");
@@ -30,31 +30,21 @@ t("pure：captureBackgroundColor 半透明叠 fallback", () => {
   );
 });
 
-t("MDM：captureLightboxVisual 克隆所见 + dialog 背景 + FO", () => {
-  assert.ok(mdm.includes("function captureLightboxVisual"));
-  assert.ok(mdm.includes("function inlineComputedStylesForCapture"));
-  assert.ok(mdm.includes("function resolveCaptureBg"));
-  assert.ok(mdm.includes("foreignObjectRendering"));
-  assert.ok(mdm.includes("captureBackgroundColor") || mdm.includes("resolveCaptureBg"));
+t("MDM：captureLightboxVisual 克隆所见 + dialog 背景，非 FO", () => {
   const cap = mdm.slice(
     mdm.indexOf("async function captureLightboxVisual"),
     mdm.indexOf("async function rasterizeSvgMarkupHtml2Canvas")
   );
-  assert.ok(cap.includes("inlineComputedStylesForCapture"));
-  assert.ok(cap.includes("resolveCaptureBg"));
-  assert.ok(cap.includes("dialog"));
-  assert.ok(!/background:#ffffff;color:#111111/.test(cap));
-  // SVG 优先 FO；表格/代码 HTML 只走非 FO，避免「成功但只剩文字」
-  assert.ok(cap.includes("foOrder") && /svg\s*\?\s*\[\s*true\s*,\s*false\s*\]\s*:\s*\[\s*false\s*\]/.test(cap));
+  assert.ok(cap.includes("inlineComputedStylesForCapture(el, clone)"));
+  assert.ok(cap.includes('resolveCaptureBg(el.closest("dialog") || el'));
+  assert.ok(cap.includes("foreignObjectRendering: false"));
+  assert.ok(!/#ffffff/.test(cap));
 });
 
-t("MDM：图表导出用 captureLightboxVisual，不改活节点 transform", () => {
-  const exp = mdm.slice(mdm.indexOf("async function exportLightbox"), mdm.indexOf("els.preview.addEventListener(\"click\""));
-  assert.ok(exp.includes("captureLightboxVisual(svgHost"));
-  assert.ok(!/svgHost\.style\.transform\s*=\s*"none"/.test(exp));
-  // SVG 同步下载勿改坏
-  assert.ok(exp.includes('fmt === "svg"'));
-  assert.ok(exp.includes("image/svg+xml"));
+t("两端：放大与下载用同一份图表 SVG 标记", () => {
+  const fill = mdm.slice(mdm.indexOf("function fillSvgPreview"), mdm.indexOf("refreshLightbox = () =>"));
+  assert.ok(fill.includes("exportSvgMarkup = F.svgForExport(") && fill.includes("svgHost.innerHTML = MP.stripXmlDeclaration(exportSvgMarkup)"));
+  assert.ok(mdread.includes("data.svg = F.svgForExport(") && mdread.includes("host.innerHTML = MP.stripXmlDeclaration(data.svg)"));
 });
 
 t("MDM：代码/表格 rasterize 走 captureLightboxVisual", () => {
@@ -69,8 +59,8 @@ t("MDM：代码/表格 rasterize 走 captureLightboxVisual", () => {
 t("mdread：rasterize 对齐背景并 inline 样式", () => {
   assert.ok(mdread.includes("function resolveCaptureBg"));
   assert.ok(mdread.includes("function inlineComputedStylesForCapture"));
-  assert.ok(mdread.includes("foreignObjectRendering"));
-  assert.ok(mdread.includes("rasterizeDomAsImage(liveSvg") || mdread.includes("rasterizeDomAsImage(host, mime, 2, dlg)"));
+  assert.ok(mdread.includes("foreignObjectRendering: false"));
+  assert.ok(mdread.includes("rasterizeDomAsImage(host, `image/${fmt}`, 2, dlg)"));
 });
 
 console.log(`md-lightbox-export-parity.test.js: ${n} passed`);

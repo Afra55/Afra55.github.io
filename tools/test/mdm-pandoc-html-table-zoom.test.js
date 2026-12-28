@@ -16,7 +16,7 @@ assert(/HTML（Pandoc · 铺满屏宽）/.test(js), "菜单须标明 Pandoc HTML
 
 assert(/addTableToolbars/.test(js), "须装饰表格工具条");
 assert(/mdm-table-zoom/.test(js), "表格须有放大");
-assert(/tableToCsv/.test(js), "表格须可下 CSV");
+assert(/F\.tableCsv\(/.test(js), "表格须可下 CSV");
 assert(/openTableLightbox/.test(js), "须有表格放大预览");
 assert(/mdm-lightbox-tablehost/.test(js), "lightbox 须支持表格");
 
