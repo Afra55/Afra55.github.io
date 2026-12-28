@@ -157,6 +157,22 @@
     return out;
   }
 
+  /** YAML 标量 → 文本：成对的引号才剥，单边引号是内容的一部分 */
+  function yamlValue(raw) {
+    const v = String(raw).trim();
+    if (/^"[\s\S]*"$/.test(v) && v.length > 1) return v.slice(1, -1).replace(/\\(["\\])/g, "$1");
+    if (/^'[\s\S]*'$/.test(v) && v.length > 1) return v.slice(1, -1).replace(/''/g, "'");
+    return v;
+  }
+
+  /** 文本 → YAML 标量：含 `: `、` #` 或以特殊符号开头时加引号，否则别的软件会报头部格式错误 */
+  function yamlText(text, inList = false) {
+    const s = String(text ?? "").replace(/[\r\n]+/g, " ").trim();
+    const special = /^[-?:,[\]{}#&*!|>'"%@`]|:(?:\s|$)|\s#/.test(s) || (inList && /[,[\]{}]/.test(s));
+    if (s && !special) return s;
+    return `"${s.replace(/[\\"]/g, "\\$&")}"`;
+  }
+
   /** 解析 YAML front-matter（title/tags；head=原始头部） */
   function parseFrontMatter(text) {
     const m = String(text || "").match(/^\uFEFF?---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
@@ -165,7 +181,7 @@
     const body = m[2];
     let title = "";
     let tags = [];
-    const clean = (v) => String(v).trim().replace(/^["']|["']$/g, "");
+    const clean = yamlValue;
     const lines = head.split(/\r?\n/);
     for (let i = 0; i < lines.length; i += 1) {
       const mm = lines[i].match(/^([A-Za-z_-]+):\s*(.*)$/);
@@ -176,9 +192,8 @@
       else if (key === "tags" || key === "tag") {
         if (val) {
           // 行内：tags: [a, b] / tags: a, b / tags: a
-          tags = val
-            .replace(/^\[|\]$/g, "")
-            .split(/[,，]/)
+          const quoted = `(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^']|'')*')`;
+          tags = (val.replace(/^\[|\]$/g, "").match(new RegExp(`\\s*${quoted}\\s*(?=[,，]|$)|[^,，]+`, "g")) || [])
             .map(clean)
             .filter(Boolean);
         } else {
@@ -397,7 +412,7 @@
     );
   }
 
-  /** 逐个改写链接目标：fn(raw) 返回新路径（未编码）或 null 表示不动 */
+  /** 逐个改写链接目标：fn(raw) 返回可直接写回的新目标（见 encodeRefPath）或 null 表示不动 */
   function rewriteRefs(text, fn) {
     const src = String(text || "");
     let out = "";
@@ -429,6 +444,17 @@
     return same.length === 1 ? same[0] : same.includes(base) ? base : null;
   }
 
+  /** 表格行 → 单元格；`\|` 是单元格里的竖线，不是分隔 */
+  function splitTableRow(line) {
+    return String(line)
+      .trim()
+      .replace(/\\\|/g, "\0")
+      .replace(/^\|/, "")
+      .replace(/\|$/, "")
+      .split("|")
+      .map((c) => c.trim().replace(/\0/g, "|"));
+  }
+
   /** 解析光标所在行的 Markdown 表格 → {start,end,grid,cols}；不在表格内返回 null */
   function parseTableAt(lines, idx) {
     const isRow = (l) => /^\s*\|.*\|\s*$/.test(String(l || ""));
@@ -458,13 +484,7 @@
           });
         continue;
       }
-      const cells = String(lines[i])
-        .trim()
-        .replace(/^\|/, "")
-        .replace(/\|$/, "")
-        .split("|")
-        .map((c) => c.trim());
-      grid.push(cells);
+      grid.push(splitTableRow(lines[i]));
     }
     if (!grid.length) return null;
     const cols = Math.max(...grid.map((r) => r.length));
@@ -484,7 +504,7 @@
     const header = o.header !== false;
     const cols = Math.max(...grid.map((r) => r.length), 1);
     const pad = (r) => {
-      const c = [...r];
+      const c = r.map((v) => String(v ?? "").replace(/\|/g, "\\|"));
       while (c.length < cols) c.push("");
       return c;
     };
@@ -871,6 +891,7 @@
     splitSafeRelParts,
     histDirKeyFromFileName,
     collectMdRelPaths,
+    yamlText,
     parseFrontMatter,
     isRelativeRef,
     sanitizeRelPath,

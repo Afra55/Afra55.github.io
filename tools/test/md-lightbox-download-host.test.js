@@ -69,7 +69,7 @@ t("MDM：html2canvas 前去掉 XML 声明", () => {
 
 t("mdread：downloadBlob 挂 dialog[open]；图片下原文件", () => {
   assert.ok(mdread.includes("function nonInertMountHost"));
-  const fn = mdread.slice(mdread.indexOf("function downloadBlob"), mdread.indexOf("function plainTable"));
+  const fn = mdread.slice(mdread.indexOf("function downloadBlob"), mdread.indexOf("function decorateTools"));
   assert.ok(fn.includes("nonInertMountHost"));
   const img = mdread.slice(mdread.indexOf("async function downloadImage"), mdread.indexOf("function imageInfo"));
   assert.ok(img.includes("F.fetchImageBlob(src)") && img.includes("imageExtOfBlob") && img.includes('"CORS"'));

@@ -474,6 +474,47 @@
     }
   }
 
+  // ---- 表格导出 ----
+  /** 表格副本：去掉嵌在单元格里的「放大 / 下载」按钮 */
+  function plainTable(table) {
+    const clone = table.cloneNode(true);
+    clone.querySelectorAll("button, [data-html2canvas-ignore], .mdm-img-toolbar, .mdm-code-toolbar").forEach((n) => n.remove());
+    return clone;
+  }
+
+  function tableCsv(table) {
+    const plain = plainTable(table);
+    plain.querySelectorAll("br").forEach((n) => n.replaceWith("\n"));
+    plain.querySelectorAll(".katex-mathml").forEach((n) => n.remove());
+    return [...plain.querySelectorAll("tr")]
+      .map((tr) =>
+        [...tr.children]
+          .map((c) => `"${String(c.textContent || "").trim().replace(/\s*\r?\n\s*/g, " ").replace(/"/g, '""')}"`)
+          .join(",")
+      )
+      .join("\n");
+  }
+
+  /** 表格 → 独立 HTML：图片与公式样式都内嵌（blob: 地址离开本页就失效） */
+  async function tableHtml(table, katexBase) {
+    const body = plainTable(table);
+    await Promise.all(
+      [...body.querySelectorAll('img[src^="blob:"]')].map(async (img) => {
+        const blob = await fetchImageBlob(img.getAttribute("src"));
+        img.src = await new Promise((resolve, reject) => {
+          const r = new FileReader();
+          r.onload = () => resolve(r.result);
+          r.onerror = () => reject(r.error);
+          r.readAsDataURL(blob);
+        });
+      })
+    );
+    const css = await katexCssFor(body.outerHTML, katexBase);
+    return `<!doctype html><html lang="zh"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" /><title>table</title>
+<style>body{margin:1rem;font-family:system-ui,sans-serif}table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:.35rem .55rem;text-align:left}th{background:#f4f4f5}img{max-width:100%}${css}</style>
+</head><body>${body.outerHTML}</body></html>`;
+  }
+
   // ---- 渲染安全与兼容 ----
   /** markdown-it 默认拦掉 SVG data URL，图片会变成一长串源码；<img> 里的 SVG 不执行脚本，可放行 */
   function allowSvgDataImages(md) {
@@ -566,6 +607,9 @@
     plateForImage,
     fitScale,
     katexCssFor,
+    plainTable,
+    tableCsv,
+    tableHtml,
     allowSvgDataImages,
     sanitizeHtml,
     parkRelativeAssets,

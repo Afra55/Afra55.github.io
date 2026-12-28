@@ -637,7 +637,7 @@ async function browserChecks() {
 
 /**
  * 文件夹模式（用浏览器私有文件系统冒充所选文件夹）：
- * 打开即收录子目录 → 切文档不冲掉真实文件 → 相对图片 → 删除恢复回原目录
+ * 打开即收录子目录 → 切文档不冲掉真实文件 → 相对图片 → 删除恢复回原目录 → 打不开的文档不被上一篇盖掉
  */
 async function folderModeChecks(page) {
   await page.evaluate(async () => {
@@ -708,6 +708,27 @@ async function folderModeChecks(page) {
   await page.waitForFunction(() => document.querySelectorAll("#mdm-list [data-id]").length === 3, { timeout: 10000 });
   assert(/^# 丙/m.test((await read("子 目录/丙.md")) || ""), "restore should go back to its folder");
   await page.click('#mdm-modal [data-mdl="close"]');
+
+  await open("甲");
+  await page.evaluate(() => {
+    const original = FileSystemDirectoryHandle.prototype.getFileHandle;
+    window.__smokeLocked = true;
+    FileSystemDirectoryHandle.prototype.getFileHandle = async function (name, ...rest) {
+      if (window.__smokeLocked && name === "乙.md") throw new DOMException("busy", "NotReadableError");
+      return original.call(this, name, ...rest);
+    };
+    [...document.querySelectorAll("#mdm-list [data-id]")].find((e) => /乙/.test(e.querySelector(".mdm-item-title").textContent)).click();
+  });
+  await page.waitForFunction(() => /读取失败/.test(document.getElementById("mdm-error").textContent), { timeout: 10000 });
+  await page.evaluate(() => {
+    window.__smokeLocked = false;
+  });
+  await page.click("#mdm-mode-edit");
+  await page.click("#mdm-editor .cm-content");
+  await page.keyboard.type("接着写");
+  await page.waitForFunction(() => /已自动保存/.test(document.getElementById("mdm-save-status").textContent), { timeout: 10000 });
+  assert(/接着写/.test(await read("甲.md")), "typing after a failed open should stay in the previous doc");
+  assert(!/接着写|内容 AAA/.test(await read("乙.md")), "a doc that failed to open must not be overwritten");
   console.log("STEP folder-mode-ok");
 }
 

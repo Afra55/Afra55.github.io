@@ -26,7 +26,7 @@ t("mdread：不走另存为选路径 API，直接 blob 下载", () => {
 });
 
 t("mdread：downloadBlob 挂 dialog + MouseEvent", () => {
-  const fn = mdread.slice(mdread.indexOf("function downloadBlob"), mdread.indexOf("function plainTable"));
+  const fn = mdread.slice(mdread.indexOf("function downloadBlob"), mdread.indexOf("function decorateTools"));
   assert.ok(fn.includes("nonInertMountHost"));
   assert.ok(fn.includes("MouseEvent"));
   assert.ok(!/document\.body\.appendChild\(a\)/.test(fn));

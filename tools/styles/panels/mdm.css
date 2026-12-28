@@ -57,10 +57,11 @@
   font-size: 1rem; border: 1px solid var(--line); border-radius: 8px;
 }
 .mdm-icon-btn.is-on { color: var(--accent); border-color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, transparent); }
-/* 浮层（搜索 / 排序 / 分组）：fixed 定位，由 JS 摆到按钮下方，避免被侧栏 overflow 裁掉 */
+/* 浮层（搜索 / 排序 / 分组）：fixed 定位，由 JS 摆到按钮下方，避免被侧栏 overflow 裁掉。
+   浮层、弹窗、抽屉的底色都叠在不透明的 --bg-0 上：面板色带 alpha，单用会透出下面的字 */
 .mdm-pop {
   position: fixed; z-index: 80;
-  background: var(--panel-strong, var(--bg-0)); border: 1px solid var(--line); border-radius: 10px;
+  background: linear-gradient(var(--panel-strong), var(--panel-strong)), var(--bg-0); border: 1px solid var(--line); border-radius: 10px;
   padding: 0.35rem; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.4);
 }
 .mdm-pop[hidden] { display: none !important; }
@@ -191,7 +192,7 @@
   width: max-content;
   min-width: 12.5rem;
   max-width: min(94vw, 22rem);
-  background: var(--panel-strong, var(--bg-0)); border: 1px solid var(--line); border-radius: 10px;
+  background: linear-gradient(var(--panel-strong), var(--panel-strong)), var(--bg-0); border: 1px solid var(--line); border-radius: 10px;
   padding: 0.25rem; box-shadow: 0 10px 26px rgba(0, 0, 0, 0.35);
   max-height: min(70vh, 30rem);
   overflow-x: hidden;
@@ -242,7 +243,7 @@
   .mdm-side {
     position: absolute; left: 0; top: 0; bottom: 0; z-index: 12;
     width: min(82vw, 320px);
-    background: var(--panel, #1b1b1f);
+    background: linear-gradient(var(--panel-strong), var(--panel-strong)), var(--bg-0);
     box-shadow: 0 14px 40px rgba(0, 0, 0, 0.5);
   }
   .mdm-title { flex-basis: 100%; }
@@ -254,7 +255,7 @@
 .mdm-imgtools {
   position: fixed; z-index: 70; display: flex; align-items: center; gap: 0.25rem;
   padding: 0.3rem 0.45rem; border: 1px solid var(--line); border-radius: 10px;
-  background: var(--panel-strong, var(--bg-0)); box-shadow: 0 10px 26px rgba(0, 0, 0, 0.35);
+  background: linear-gradient(var(--panel-strong), var(--panel-strong)), var(--bg-0); box-shadow: 0 10px 26px rgba(0, 0, 0, 0.35);
   font-size: 0.8rem; color: var(--muted);
 }
 .mdm-imgtools button {
@@ -600,7 +601,7 @@ body.mdm-immersive #mdm .mdm-main { min-height: 0; }
 .mdm-ctxmenu {
   position: fixed; z-index: 13000; min-width: 10rem;
   display: flex; flex-direction: column; padding: 0.25rem;
-  background: var(--panel-strong, var(--bg-0)); border: 1px solid var(--line); border-radius: 10px;
+  background: linear-gradient(var(--panel-strong), var(--panel-strong)), var(--bg-0); border: 1px solid var(--line); border-radius: 10px;
   box-shadow: 0 12px 30px rgba(0, 0, 0, 0.4);
 }
 .mdm-ctxmenu button { text-align: left; padding: 0.35rem 0.6rem; border: none; background: transparent; color: var(--ink); border-radius: 7px; cursor: pointer; font-size: 0.85rem; }
@@ -610,7 +611,7 @@ body.mdm-immersive #mdm .mdm-main { min-height: 0; }
 .mdm-ctx-submenu {
   position: absolute; left: 100%; top: 0; min-width: 12rem; max-height: 60vh; overflow: auto;
   display: flex; flex-direction: column; padding: 0.25rem;
-  background: var(--panel-strong, var(--bg-0)); border: 1px solid var(--line); border-radius: 10px;
+  background: linear-gradient(var(--panel-strong), var(--panel-strong)), var(--bg-0); border: 1px solid var(--line); border-radius: 10px;
   box-shadow: 0 12px 30px rgba(0, 0, 0, 0.4);
 }
 .mdm-ctx-submenu[hidden] { display: none !important; }
@@ -651,7 +652,7 @@ body.mdm-immersive #mdm .mdm-main { min-height: 0; }
 /* 表格编辑弹窗 */
 .mdm-modal { position: fixed; inset: 0; z-index: 60; background: rgba(0, 0, 0, 0.45); display: flex; align-items: center; justify-content: center; padding: 1rem; }
 .mdm-modal[hidden] { display: none; }
-.mdm-modal-box { background: var(--panel, #1b1b1f); border: 1px solid var(--line); border-radius: 12px; max-width: min(92vw, 900px); max-height: 86vh; overflow: auto; padding: 0.9rem; box-shadow: 0 12px 40px rgba(0, 0, 0, 0.4); }
+.mdm-modal-box { background: linear-gradient(var(--panel-strong), var(--panel-strong)), var(--bg-0); border: 1px solid var(--line); border-radius: 12px; max-width: min(92vw, 900px); max-height: 86vh; overflow: auto; padding: 0.9rem; box-shadow: 0 12px 40px rgba(0, 0, 0, 0.4); }
 .mdm-modal-head { display: flex; align-items: center; justify-content: space-between; gap: 0.6rem; margin-bottom: 0.6rem; }
 .mdm-grid-wrap { overflow: auto; max-height: 60vh; }
 .mdm-grid { border-collapse: collapse; }

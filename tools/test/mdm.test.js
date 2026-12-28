@@ -25,6 +25,16 @@ t("parseFrontMatter", () => {
   assert.deepStrictEqual(r.tags, ["a", "b"]);
   assert.strictEqual(r.body.trim(), "正文");
 
+  // 带特殊符号的标题 / 标签：写出去别的软件也认，读回来一字不差
+  for (const s of ["普通", "接口: 登录", '他说"好"', '"引"号', "[草稿] 一", "a #b", "结尾:", "- 列", "O'Neil", "反\\斜: x", "C# 12:30"]) {
+    const doc = P.parseFrontMatter(`---\ntitle: ${P.yamlText(s)}\ntags: [前, ${P.yamlText(s, true)}, ${P.yamlText("a, b", true)}]\n---\n\n正文`);
+    assert.strictEqual(doc.title, s);
+    assert.deepStrictEqual(doc.tags, ["前", s, "a, b"]);
+  }
+  assert.strictEqual(P.yamlText("接口: 登录"), '"接口: 登录"');
+  assert.strictEqual(P.yamlText("普通"), "普通");
+  assert.deepStrictEqual(P.parseFrontMatter("---\ntags: a，b, 'c'\n---\n").tags, ["a", "b", "c"]);
+
   const nofm = P.parseFrontMatter("没有 fm 的正文");
   assert.strictEqual(nofm.title, "");
   assert.deepStrictEqual(nofm.tags, []);
@@ -77,6 +87,11 @@ t("表格解析与生成", () => {
   assert.strictEqual(r.end, 3);
   assert.deepStrictEqual(r.grid, [["A", "B"], ["1", "2"]]);
   assert.strictEqual(P.buildTable(r.grid), "| A | B |\n| --- | --- |\n| 1 | 2 |");
+  // 单元格里的竖线：读出来是 |，写回去是 \|，列数不变
+  const piped = ["| 命令 | 说明 |", "| --- | --- |", "| a \\| b | c |"];
+  const pg = P.parseTableAt(piped, 0).grid;
+  assert.deepStrictEqual(pg, [["命令", "说明"], ["a | b", "c"]]);
+  assert.strictEqual(P.buildTable(pg), piped.join("\n"));
   assert.strictEqual(P.parseTableAt(lines, 0).start, 1);
   assert.strictEqual(P.parseTableAt(["foo", "bar", "baz"], 1), null);
 });

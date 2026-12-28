@@ -249,26 +249,6 @@
     setTimeout(() => URL.revokeObjectURL(url), 2000);
   }
 
-  /** 去掉表格里嵌着的「放大 / 下载」按钮，免得混进放大图与 CSV */
-  function plainTable(table) {
-    const clone = table.cloneNode(true);
-    clone.querySelectorAll("button, .mdm-img-toolbar, .mdm-code-toolbar").forEach((n) => n.remove());
-    return clone;
-  }
-
-  function tableToCsv(table) {
-    const plain = plainTable(table);
-    plain.querySelectorAll("br").forEach((n) => n.replaceWith("\n"));
-    plain.querySelectorAll(".katex-mathml").forEach((n) => n.remove());
-    return [...plain.querySelectorAll("tr")]
-      .map((tr) =>
-        [...tr.children]
-          .map((c) => `"${String(c.textContent || "").trim().replace(/\s*\r?\n\s*/g, " ").replace(/"/g, '""')}"`)
-          .join(",")
-      )
-      .join("\n");
-  }
-
   function decorateTools(root) {
     F.inlineSvgFigures(root).forEach((svg) => {
       const div = document.createElement("div");
@@ -1056,23 +1036,24 @@
         if (!table) return;
         const act = tableBtn.dataset.act;
         if (act === "csv") {
-          downloadBlob(new Blob(["\ufeff" + tableToCsv(table)], { type: "text/csv;charset=utf-8" }), "table.csv");
+          downloadBlob(new Blob(["\ufeff" + F.tableCsv(table)], { type: "text/csv;charset=utf-8" }), "table.csv");
           toast?.("已下载 table.csv");
           return;
         }
         if (act === "html") {
-          const body = plainTable(table).outerHTML;
-          void F.katexCssFor(body, `${VENDOR_BASE}katex/`).then((css) => {
-            const html = `<!doctype html><meta charset="utf-8"><style>table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:.35rem}${css}</style>${body}`;
-            downloadBlob(new Blob([html], { type: "text/html;charset=utf-8" }), "table.html");
-            toast?.("已下载 table.html");
-          });
+          F.tableHtml(table, `${VENDOR_BASE}katex/`).then(
+            (html) => {
+              downloadBlob(new Blob([html], { type: "text/html;charset=utf-8" }), "table.html");
+              toast?.("已下载 table.html");
+            },
+            (err) => toast?.(`下载失败：${err?.message || err}`)
+          );
           return;
         }
         if (act === "zoom") {
           lb.open(
             "table",
-            { node: plainTable(table), csv: tableToCsv(table) },
+            { node: F.plainTable(table), csv: F.tableCsv(table) },
             "表格 · 滚轮缩放 · 空白处拖动（单元格上 Shift+拖）· 可下载 CSV/图片"
           );
         }
@@ -1148,7 +1129,7 @@
     const preview = opts.preview;
     const outline = opts.outline || null;
     const toast = opts.toast || (() => {});
-    const assetUrlCache = new Map();
+    let assetUrlCache = new Map();
     let md = null;
     let renderSeq = 0;
     const lb = createLightbox(toast);
@@ -1163,7 +1144,9 @@
 
     /** 重新解析相对图片（换了图片文件夹后用，不必整篇重渲） */
     async function loadAssets() {
+      const seq = renderSeq;
       const missing = await resolvePreviewAssets(preview, opts.resolveAsset, assetUrlCache);
+      if (seq !== renderSeq) return; // 期间已换了文档：别把上一篇的缺图提示挂上来
       decorateTools(preview);
       opts.onMissing?.(missing);
     }
@@ -1179,7 +1162,9 @@
         await ensureVendors();
         if (isStale()) return;
         if (!md) md = createMd();
+        // 每次换新表：上一篇还没读完的图若落进来，同名路径会串图
         revokeAssetUrls(assetUrlCache);
+        assetUrlCache = new Map();
         preview.replaceChildren(F.parkRelativeAssets(renderMarkdown(md, text), MP.isRelativeRef));
         applyTaskLists(preview);
         applyHeadingAnchors(preview);
