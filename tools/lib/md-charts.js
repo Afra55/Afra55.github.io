@@ -108,23 +108,89 @@
     return v.renderString(text, opts);
   }
 
+  const PU_SCRIPTS = new Set(["themes.js", "openiconic.js", "emoji.js", "c4.min.js", "azure.min.js", "archimate.min.js", "eip.min.js"]);
+  const PU_IMG_LIMIT = 4 * 1024 * 1024;
+
+  function chartCtx() {
+    return window.__mdChartCtx || null;
+  }
+
+  /** 只读当前打开的文件夹：拒绝网址、盘符和跳出文件夹的路径 */
+  function localChartRef(ref) {
+    const bare = String(ref || "").trim().replace(/^<|>$/g, "").replace(/[?#].*$/, "");
+    if (!bare || /^[a-z][a-z0-9+.-]*:/i.test(bare) || bare.startsWith("//") || bare.startsWith("/") || bare.includes("\0")) return "";
+    return bare;
+  }
+
+  async function blobDataUrl(blob, name) {
+    if (blob.size > PU_IMG_LIMIT) throw new Error(`本地图片太大：${name}`);
+    const buf = new Uint8Array(await blob.arrayBuffer());
+    let bin = "";
+    for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+    const ext = (String(name).match(/\.([a-z0-9]+)$/i) || [])[1]?.toLowerCase() || "";
+    const mime = blob.type && blob.type !== "application/octet-stream" ? blob.type : { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", svg: "image/svg+xml" }[ext] || "application/octet-stream";
+    return `data:${mime};base64,${btoa(bin)}`;
+  }
+
+  async function readChartFile(ref, from) {
+    const ctx = chartCtx();
+    const bare = localChartRef(ref);
+    if (!bare) throw new Error(`只读取当前文件夹里的文件：${String(ref || "").slice(0, 60)}`);
+    if (!ctx?.read) throw new Error("打开文件夹后才能读取 PlantUML 的本地文件");
+    const hit = await ctx.read(bare, from || ctx.docPath || "");
+    if (!hit?.blob) throw new Error(`当前文件夹里找不到 ${bare}`);
+    return hit;
+  }
+
+  /** 本地图片改成 data URL；PlantUML 自己读不到文件夹里的图 */
+  async function embedPlantumlImages(text) {
+    const jobs = [];
+    const re = /<img\b([^>]*?)>/gi;
+    let m;
+    while ((m = re.exec(text))) jobs.push({ raw: m[0], inner: m[1] });
+    for (const job of jobs) {
+      const src = (job.inner.match(/^\s*:\s*([^"{]+)/) || job.inner.match(/\bsrc\s*=\s*"([^"]+)"/i) || job.inner.match(/\bsrc\s*=\s*([^\s"{]+)/i) || [])[1];
+      if (!src || /^data:/i.test(src.trim())) continue;
+      const hit = await readChartFile(src.trim(), chartCtx()?.docPath || "");
+      const url = await blobDataUrl(hit.blob, hit.path || src);
+      text = text.replace(job.raw, job.raw.replace(src, url));
+    }
+    return text;
+  }
+
   async function plantuml(source, scheme) {
     const V = await load("graphviz");
     window.PLANTUML_VIZ = V;
     window.PLANTUML_STDLIB_BASE = F.chartVendorUrl("");
     window.PLANTUML_STDLIB_LOADER = (url, _ok, err) => {
-      if (url === "themes.js" || url === "openiconic.js") return false;
+      if (PU_SCRIPTS.has(url)) return false;
       err(`未内置 ${url}`);
+      return true;
+    };
+    window.PLANTUML_FILE_LOADER = (path, from, ok, fail) => {
+      readChartFile(path, from)
+        .then(async (hit) => ok(hit.path || path, await hit.blob.text()))
+        .catch((err) => fail(err?.message || String(err)));
       return true;
     };
     const lib = await load("plantuml");
     let text = source.trim();
     if (!/^@start\w+/m.test(text)) text = `@startuml\n${text}\n@enduml`;
+    if (/<qrcode[\s:]/i.test(text)) throw new Error("二维码暂不支持");
+    if (/!include(?:url|sub)?\s+<?https?:/i.test(text)) throw new Error("不能联网读取外部 include");
+    text = await embedPlantumlImages(text);
     const svg = await new Promise((resolve, reject) =>
       lib.renderToString(text.split(/\r?\n/), resolve, (m) => reject(new Error(String(m))), { dark: scheme === "dark" })
     );
     const err = plantumlError(svg);
+    const plain = `${err} ${String(svg).replace(/<[^>]+>/g, " ")}`;
+    const miss = plain.match(/cannot include\s+(\S+)/i);
+    if (miss && /^</.test(miss[1])) throw new Error(`未内置 ${miss[1]}`);
+    if (miss) throw new Error(chartCtx()?.read ? `当前文件夹里读不到 ${miss[1]}` : "打开文件夹后才能读取 PlantUML 的本地文件");
     if (err) throw new Error(err);
+    if (/Can't find file|cannot load stdlib|只读取当前文件夹|打开文件夹后才能|当前文件夹里找不到|不能联网/i.test(plain)) {
+      throw new Error(plain.replace(/\s+/g, " ").trim().slice(0, 160));
+    }
     return svg;
   }
 
@@ -438,13 +504,32 @@
       height: h,
     };
     for (const axis of ["xaxis", "yaxis"]) merged[axis] = { gridcolor: p.line, zerolinecolor: p.muted, linecolor: p.muted, ...(layout[axis] || {}) };
+    const tile = /^(scattermap|scattermapbox|choroplethmap|choroplethmapbox|densitymap|densitymapbox)$/;
+    const geo = /^(choropleth|scattergeo)$/;
+    const solid3d = /^(scatter3d|surface|mesh3d|cone|streamtube|volume|isosurface)$/;
+    let needTopo = false;
+    let has3d = false;
     for (const t of data) {
       if (!t || typeof t !== "object") continue;
-      if (/map|mapbox/.test(String(t.type || "")) || (/^(choropleth|scattergeo)$/.test(t.type) && !t.geojson)) throw new Error("Plotly 地图需要联网下载底图，请改用 geojson 代码块");
+      const type = String(t.type || "");
+      if (tile.test(type) || /mapbox/.test(type)) throw new Error("Plotly 瓦片地图需要联网底图，本地画不了");
+      if (geo.test(type) && !t.geojson) {
+        const scope = String(layout.geo?.scope || "world");
+        if (scope !== "world") throw new Error("目前只内置了世界轮廓");
+        needTopo = true;
+      }
+      if (solid3d.test(type)) has3d = true;
       if (typeof t.geojson === "string") throw new Error("图表引用了外部数据，请把 geojson 直接写进配置");
       if (typeof t.source === "string" && !/^data:/i.test(t.source)) throw new Error("图表引用了外部图片");
     }
-    const url = await lib.toImage({ data, layout: merged, config: { topojsonURL: "data:,", plotlyServerURL: "about:blank" } }, { format: "svg", width: w, height: h });
+    // 3D 导出会把 WebGL 收成图片；透明底在部分查看器里会变成黑底，改铺当前主题底色
+    if (has3d && layout.paper_bgcolor == null) {
+      merged.paper_bgcolor = p.bg;
+      merged.plot_bgcolor = layout.plot_bgcolor || p.bg;
+      merged.scene = { bgcolor: p.bg, ...(layout.scene || {}) };
+    }
+    const topo = needTopo ? F.chartVendorUrl("") : "data:,";
+    const url = await lib.toImage({ data, layout: merged, config: { topojsonURL: topo, plotlyServerURL: "about:blank" } }, { format: "svg", width: w, height: h });
     return decodeURIComponent(url.slice(url.indexOf(",") + 1));
   }
 
@@ -745,12 +830,18 @@
     return new XMLSerializer().serializeToString(svg);
   }
 
-  async function render(kind, source, scheme, width, lang) {
+  async function render(kind, source, scheme, width, lang, ctx) {
     const fn = RENDERERS[kind];
     if (!fn) throw new Error(`不支持的图表：${kind}`);
     const s = scheme === "dark" ? "dark" : "light";
-    const raw = await fn(String(source || ""), s, width, lang || kind);
-    return finish(raw, kind, s);
+    const prev = window.__mdChartCtx;
+    window.__mdChartCtx = ctx || null;
+    try {
+      const raw = await fn(String(source || ""), s, width, lang || kind);
+      return finish(raw, kind, s);
+    } finally {
+      window.__mdChartCtx = prev;
+    }
   }
 
   window.DevToolsMdCharts = { render };

@@ -131,7 +131,20 @@ async function main() {
   if (puOut === pu) throw new Error("plantuml export not found");
   // 顶层变量名会撞上 window.CSS 之类，包进函数里
   write("plantuml.js", `(function(){${puOut}})();`);
-  for (const f of ["themes.js", "openiconic.js"]) fs.copyFileSync(nm("@plantuml/core", f), path.join(OUT, f));
+  for (const f of ["themes.js", "openiconic.js", "emoji.js"]) fs.copyFileSync(nm("@plantuml/core", f), path.join(OUT, f));
+  // 标准库与世界轮廓不在 npm 包里：构建时拉官方文件。运行时只读本站，不访问这些地址。
+  const extras = [
+    ["c4.min.js", "https://plantuml.github.io/plantuml/js-plantuml/c4.min.js"],
+    ["azure.min.js", "https://plantuml.github.io/plantuml/js-plantuml/azure.min.js"],
+    ["archimate.min.js", "https://plantuml.github.io/plantuml/js-plantuml/archimate.min.js"],
+    ["eip.min.js", "https://plantuml.github.io/plantuml/js-plantuml/eip.min.js"],
+    ["world_110m.json", "https://cdn.plot.ly/world_110m.json"],
+  ];
+  for (const [name, url] of extras) {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`download failed ${name}`);
+    fs.writeFileSync(path.join(OUT, name), Buffer.from(await res.arrayBuffer()));
+  }
 
   const d2 = read("@d2lang/d2", "dist", "browser", "index.js");
   const d2Out = d2.replace(/export\{z as D2\};?\s*$/, reg("d2", "z"));
@@ -161,7 +174,9 @@ async function main() {
   licenses.push(`==== echarts/licenses/LICENSE-d3 ====\n${read("echarts", "licenses", "LICENSE-d3")}`);
   licenses.push(`==== IBM Plex Sans ====\n${read("@zenuml/core", "dist", "fonts", "IBM-Plex-LICENSE.txt")}`);
   licenses.push(`==== draw.io viewer ${DRAWIO} (Apache-2.0) ====\n${drawioLicense}`);
-  write("LICENSES.txt", licenses.join("\n\n"));
+  // 标准库、Twemoji、Natural Earth 不在 npm 依赖里；重建时按已核对的文本写回
+  licenses.push(fs.readFileSync(path.join(__dirname, "mdcharts-extra-licenses.txt"), "utf8").trimEnd());
+  write("LICENSES.txt", licenses.join("\n\n") + "\n");
 
   for (const f of fs.readdirSync(OUT)) console.log(`${String(fs.statSync(path.join(OUT, f)).size).padStart(9)} ${f}`);
 }

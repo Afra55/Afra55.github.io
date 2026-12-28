@@ -28,7 +28,7 @@
       }
     } catch (_) {}
   </script>
-  <link rel="stylesheet" href="./app.css?v=33" />
+  <link rel="stylesheet" href="./app.css?v=34" />
 </head>
 <body>
   <!-- 隐藏选文件：空态点击 / 程序化打开用；无顶部按钮 -->
@@ -123,6 +123,12 @@
         <button type="button" class="ghost-btn empty-secondary" id="mr-paste-btn">粘贴文本</button>
         <button type="button" class="ghost-btn empty-secondary" id="mr-resume" hidden></button>
       </div>
+
+      <div class="empty-support">
+        <p>本地可画 Mermaid、PlantUML、Graphviz、Plotly、ECharts 等图表。PlantUML 可用表情，以及 C4、Azure、Archimate、EIP。Plotly 可画热力图、树图和世界轮廓。</p>
+        <p>打开文件夹后，文中相对路径图片，以及 PlantUML 的本地 !include 和本地图片，都只读取这个文件夹。图表和图片可放大、下载。</p>
+        <p>做不到：瓦片地图、PlantUML 二维码和公式、Plotly 标题里的公式、其余标准库。只打开一篇文件时，读不到旁边的图片和 include。</p>
+      </div>
     </div>
   </div>
 
@@ -166,9 +172,9 @@
     </div>
   </div>
 
-  <script src="../lib/mdm-pure.js?v=33" defer></script>
-  <script src="../lib/md-figure.js?v=33" defer></script>
-  <script src="./preview.js?v=33" defer></script>
-  <script src="./app.js?v=33" defer></script>
+  <script src="../lib/mdm-pure.js?v=34" defer></script>
+  <script src="../lib/md-figure.js?v=34" defer></script>
+  <script src="./preview.js?v=34" defer></script>
+  <script src="./app.js?v=34" defer></script>
 </body>
 </html>

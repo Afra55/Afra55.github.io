@@ -2,7 +2,7 @@
 /* eslint-disable no-restricted-globals */
 "use strict";
 
-const SHELL_CACHE = "devtools-shell-20261228-191814";
+const SHELL_CACHE = "devtools-shell-20261229-002616";
 const PRECACHE = [
   "./",
   "./index.html",

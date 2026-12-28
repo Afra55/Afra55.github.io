@@ -50,6 +50,25 @@ t("每种图表都有渲染器和本地库，并登记懒加载", () => {
     if (kind !== "drawio") assert.ok(lazyList.includes(`"${kind}"`), `lazy ${kind}`);
   }
   assert.ok(read("lib/oss-deps.js").includes("tools/vendor/mdcharts/plantuml.js"));
+  assert.ok(read("lib/oss-deps.js").includes("Twemoji"));
+  for (const f of ["emoji.js", "c4.min.js", "azure.min.js", "archimate.min.js", "eip.min.js", "world_110m.json"]) {
+    assert.ok(fs.existsSync(path.join(root, "vendor", "mdcharts", f)), f);
+  }
+  const licenses = read("vendor/mdcharts/LICENSES.txt");
+  assert.ok(licenses.includes("==== Twemoji graphics (CC-BY-4.0) ===="));
+  assert.ok(licenses.includes("==== Natural Earth world_110m (public domain) ===="));
+  assert.ok(read("scripts/build-mdcharts.cjs").includes("mdcharts-extra-licenses.txt"));
+  assert.ok(read("lib/lazy-scripts.js").includes('id === "about" && !window.DevToolsAbout'));
+  assert.ok(read("about.js").includes("依赖清单加载中"));
+});
+
+t("热力图不再被地图规则误拦，瓦片地图仍拒绝", () => {
+  assert.ok(!charts.includes("/map|mapbox/"));
+  assert.ok(charts.includes("scattermap"));
+  assert.ok(charts.includes("world_110m.json") || charts.includes("chartVendorUrl(\"\")"));
+  assert.ok(charts.includes("emoji.js"));
+  assert.ok(charts.includes("c4.min.js"));
+  assert.ok(charts.includes("二维码暂不支持"));
 });
 
 t("图表库不往全局漏变量，配置只解析不执行", () => {

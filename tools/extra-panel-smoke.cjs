@@ -133,20 +133,33 @@ async function openPage(browser, hash, port) {
   }
   // 加载条可能延迟显示，不能只靠 !is-tool-assets-loading；须等懒加载真正就绪
   // 启动遮罩未退时 Puppeteer click 会点到 overlay，须等 is-done / 移除
-  await page.waitForFunction(
-    (id) => {
-      if (!window.__devtoolsBootReady) return false;
-      const boot = document.getElementById("devtools-boot-overlay");
-      if (boot && !boot.classList.contains("is-done")) return false;
-      if (!window.DevToolsLazy?.isToolReady?.(id)) return false;
-      if (!window.__devtoolsExtraCore || !window.DevToolsExtraKit?.$) return false;
-      if (document.querySelector(`#${id}.is-tool-assets-loading`)) return false;
-      if (document.querySelector(`#${id}[aria-busy="true"]`)) return false;
-      return true;
-    },
-    { timeout: 120000 },
-    toolId
-  );
+  try {
+    await page.waitForFunction(
+      (id) => {
+        if (!window.__devtoolsBootReady) return false;
+        const boot = document.getElementById("devtools-boot-overlay");
+        if (boot && !boot.classList.contains("is-done")) return false;
+        if (!window.DevToolsLazy?.isToolReady?.(id)) return false;
+        if (!window.__devtoolsExtraCore || !window.DevToolsExtraKit?.$) return false;
+        if (document.querySelector(`#${id}.is-tool-assets-loading`)) return false;
+        if (document.querySelector(`#${id}[aria-busy="true"]`)) return false;
+        return true;
+      },
+      { timeout: 120000 },
+      toolId
+    );
+  } catch (err) {
+    const state = await page.evaluate((id) => ({
+      boot: Boolean(window.__devtoolsBootReady),
+      overlay: document.getElementById("devtools-boot-overlay")?.className || "",
+      ready: Boolean(window.DevToolsLazy?.isToolReady?.(id)),
+      extra: Boolean(window.__devtoolsExtraCore),
+      kit: Boolean(window.DevToolsExtraKit?.$),
+      loading: Boolean(document.querySelector(`#${id}.is-tool-assets-loading`)),
+      busy: document.querySelector(`#${id}`)?.getAttribute("aria-busy") || "",
+    }), toolId).catch(() => null);
+    throw new Error(`${toolId} 未就绪：${JSON.stringify(state)}；${err.message || err}`);
+  }
   return page;
 }
 
@@ -200,6 +213,29 @@ async function testHash(page) {
   );
 }
 
+async function runSuite(puppeteer, chrome, port) {
+  const browser = await puppeteer.launch({
+    executablePath: chrome,
+    headless: true,
+    args: ["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"],
+  });
+  try {
+    const qPage = await openPage(browser, "#qrcode", port);
+    await testQrcode(qPage);
+    await qPage.close();
+
+    const uPage = await openPage(browser, "#uuid", port);
+    await testUuid(uPage);
+    await uPage.close();
+
+    const hPage = await openPage(browser, "#hash", port);
+    await testHash(hPage);
+    await hPage.close();
+  } finally {
+    await browser.close().catch(() => {});
+  }
+}
+
 async function main() {
   const chrome = findChrome();
   if (!chrome) {
@@ -215,29 +251,17 @@ async function main() {
   }
   const server = await startServer();
   const port = serverPort(server);
-  let browser;
   try {
-    browser = await puppeteer.launch({
-      executablePath: chrome,
-      headless: true,
-      args: ["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"],
-    });
-
-    const qPage = await openPage(browser, "#qrcode", port);
-    await testQrcode(qPage);
-    await qPage.close();
-
-    const uPage = await openPage(browser, "#uuid", port);
-    await testUuid(uPage);
-    await uPage.close();
-
-    const hPage = await openPage(browser, "#hash", port);
-    await testHash(hPage);
-    await hPage.close();
-
+    try {
+      await runSuite(puppeteer, chrome, port);
+    } catch (err) {
+      // CI 上偶发等满 120s；本地同一提交能过。超时再跑一遍，仍失败才判红。
+      if (!/Waiting failed|未就绪/.test(String(err.message || err))) throw err;
+      console.log(`extra-panel-smoke: 首次超时，重试一次（${err.message || err}）`);
+      await runSuite(puppeteer, chrome, port);
+    }
     console.log("extra-panel-smoke ok (qrcode, uuid, hash)");
   } finally {
-    if (browser) await browser.close().catch(() => {});
     await new Promise((r) => server.close(r));
   }
 }

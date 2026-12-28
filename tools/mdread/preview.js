@@ -345,10 +345,13 @@
     return chartStage;
   }
 
+  /** 当前文档的本地文件读取：由 createPreview 在每次渲染前接上 */
+  let chartContextOf = () => null;
+
   /** 逐张排队：mermaid.initialize 是全局的，并发会串主题 */
   function drawChart({ source, kind, lang }, scheme, width) {
     const run = async () => {
-      if (!F.usesMermaid(kind)) return F.renderChart(kind, source, scheme, width, lang);
+      if (!F.usesMermaid(kind)) return F.renderChart(kind, source, scheme, width, lang, chartContextOf());
       const prep = F.prepareMermaid(F.mermaidSource(kind, source));
       const stage = ensureChartStage(width);
       window.mermaid.initialize(F.mermaidConfig(scheme));
@@ -1130,6 +1133,8 @@
     const lb = createLightbox(toast);
     bindPreviewClicks(preview, lb, toast, { onTaskToggle: opts.onTaskToggle, onOpenRef: opts.onOpenRef });
 
+    chartContextOf = () => opts.chartContext?.() || null;
+
     outline?.addEventListener("click", (e) => {
       const btn = e.target.closest?.("[data-id]");
       if (!btn) return;
@@ -1173,6 +1178,29 @@
         if (!isStale()) decorateTools(preview);
       },
       loadAssets,
+      /** 文件夹刚接上：本地 !include 和图片这时才读得到，按原文重画 */
+      async redrawCharts() {
+        const seq = renderSeq;
+        for (const tip of preview.querySelectorAll(".mdm-mermaid-err-tip")) tip.remove();
+        for (const pre of preview.querySelectorAll("pre.mdm-mermaid-error")) {
+          pre.classList.remove("mdm-mermaid-error");
+          pre.classList.add("mdm-mermaid-pre");
+        }
+        for (const div of [...preview.querySelectorAll(".mdm-mermaid")]) {
+          const saved = chartSource.get(div);
+          if (!saved) continue;
+          const pre = document.createElement("pre");
+          pre.className = "mdm-mermaid-pre";
+          const code = document.createElement("code");
+          code.className = `language-${saved.lang || saved.kind}`;
+          code.textContent = saved.source;
+          pre.appendChild(code);
+          div.replaceWith(pre);
+        }
+        if (seq !== renderSeq) return;
+        await renderMermaid(preview, toast, () => seq !== renderSeq);
+        decorateTools(preview);
+      },
       /** 主题变了：图表按新明暗重画，开着的放大层一起换 */
       async refreshTheme() {
         lb.refresh();

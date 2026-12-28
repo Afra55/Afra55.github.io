@@ -161,6 +161,17 @@
     const catalog = window.DevToolsOssDeps;
     if (!catalog?.groups?.length) {
       host.innerHTML = `<p class="hint tight">依赖清单加载中…</p>`;
+      if (!renderOssDeps._t) {
+        let n = 0;
+        renderOssDeps._t = setInterval(() => {
+          n += 1;
+          if (window.DevToolsOssDeps?.groups?.length || n > 40) {
+            clearInterval(renderOssDeps._t);
+            renderOssDeps._t = 0;
+            renderOssDeps();
+          }
+        }, 50);
+      }
       return;
     }
 

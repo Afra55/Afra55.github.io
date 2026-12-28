@@ -2520,14 +2520,17 @@
 
     let mermaidQueue = Promise.resolve();
     /** 逐张排队：mermaid.initialize 是全局的，预览与导出并发会串主题 */
-    const chartKey = ({ kind, lang, source }, scheme) => (kind === "mermaid" ? `${scheme}::${source}` : `${scheme}::${kind}/${lang}::${source}`);
+    const chartKey = ({ kind, lang, source }, scheme) => (kind === "mermaid" ? `${scheme}::${source}` : `${scheme}::${kind}/${lang}::${kind === "plantuml" ? currentDocPath() + "::" : ""}${source}`);
     function drawMermaid(source, scheme, chart = { kind: "mermaid", lang: "mermaid", source }) {
       const job = mermaidQueue.then(async () => {
         const key = chartKey(chart, scheme);
         const cached = state.mermaidCache.get(key);
         if (cached) return cached;
         if (!F.usesMermaid(chart.kind)) {
-          const out = await F.renderChart(chart.kind, source, scheme, els.preview?.clientWidth, chart.lang);
+          const out = await F.renderChart(chart.kind, source, scheme, els.preview?.clientWidth, chart.lang, {
+            docPath: currentDocPath(),
+            read: (ref, from) => readRefBlob(from || currentDocPath(), ref),
+          });
           state.mermaidCache.set(key, out);
           if (state.mermaidCache.size > 80) state.mermaidCache.delete(state.mermaidCache.keys().next().value);
           return out;
