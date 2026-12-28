@@ -4,7 +4,7 @@
 /**
  * MD 阅读页浏览器冒烟：
  * 主题（浅 / 深 / 跟随系统）与图表同色 → 放大层不透明、整图可见 → 图表只下 SVG、图片下原格式 →
- * 公式根号、front matter、任务框真实点击、刷新恢复。
+ * 公式根号、front matter、任务框真实点击、刷新恢复、相对链接不离开本页。
  * 找不到 Chrome/Edge 或 puppeteer 时 SKIP（不判失败）。
  */
 const fs = require("fs");
@@ -28,6 +28,8 @@ tags: [a]
 公式 $\\sqrt{x}$
 
 - [ ] 任务一
+
+[看别篇](别篇.md#节)
 
 ![图 一](data:image/png;base64,${PNG})
 
@@ -194,8 +196,14 @@ async function main() {
     assert(await page.$eval(".mdm-task-cb", (e) => e.checked), "reload should restore doc and task state");
     console.log("STEP restore-ok");
 
+    // 相对链接：不能把阅读页顶成站点 404，要说明怎么办
+    await page.click("#mr-preview a[data-md-ref]");
+    await page.waitForFunction(() => /要打开「别篇\.md」/.test(document.getElementById("mr-assets-text").textContent), { timeout: 5000 });
+    assert(new URL(page.url()).pathname.endsWith("/mdread/index.html"), `link left the reader: ${page.url()}`);
+    console.log("STEP link-ok");
+
     assert(!errors.length, `pageerror: ${errors.join("; ")}`);
-    console.log("mdread-smoke ok (theme/charts/lightbox/download/task/restore)");
+    console.log("mdread-smoke ok (theme/charts/lightbox/download/task/restore/link)");
   } finally {
     if (browser) await browser.close().catch(() => {});
     await new Promise((r) => server.close(r));

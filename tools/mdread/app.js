@@ -677,7 +677,7 @@
         applyingLive = true;
         source.fileMtime = mt;
         source.watchText = text;
-        await openText(text, f.name || currentName, { keepSource: true, preserveScroll: true });
+        await openText(text, f.name || currentName, { preserveScroll: true });
         toast("检测到外部修改，已重新加载");
       } catch (_) {
         /* 权限收回 / 文件删除：静默 */
@@ -721,7 +721,7 @@
         // 推来的可能只有正文；以库里全文为准，写回时才不会丢 front matter
         const full = await readMdmDocText().catch(() => null);
         source.watchText = full != null && sameMdText(full, text) ? full : text;
-        await openText(source.watchText, name, { keepSource: true, preserveScroll: true });
+        await openText(source.watchText, name, { preserveScroll: true });
       })().finally(() => {
         applyingLive = false;
       });
@@ -730,6 +730,13 @@
     } catch (_) {
       return false;
     }
+  }
+
+  /** 空文件：说一声并留在原来那篇，不动当前来源 */
+  function isBlank(text) {
+    if (String(text || "").trim()) return false;
+    setError("文件为空");
+    return true;
   }
 
   /** @param {{ root?: object|null, docPath?: string }} [place] 已知的图片根目录与文档位置（恢复会话时） */
@@ -741,6 +748,8 @@
       // 尽量一次要到读写，便于勾选任务写回；拒绝则仍可读
       await ensureHandlePermission(handle, "readwrite");
       const file = await handle.getFile();
+      const text = await readTextFile(file);
+      if (isBlank(text)) return false;
       source.kind = "handle";
       source.handle = handle;
       source.mdmId = "";
@@ -749,9 +758,8 @@
       source.root = place.root || null;
       source.docPath = place.docPath || source.fileName;
       source.fileMtime = file.lastModified || 0;
-      const text = await readTextFile(file);
       source.watchText = text;
-      await openText(text, file.name || "document.md", { keepSource: true });
+      await openText(text, file.name || "document.md");
       startExternalWatch();
       schedulePersistSession();
     } catch (err) {
@@ -942,12 +950,18 @@
       : `本文有 ${refs.length} 个相对路径的图片 / 媒体（${names}）。浏览器不允许网页自动读同目录文件，选一次所在文件夹即可显示。`;
   }
 
+  /** 等用户选好文件夹再继续打开的链接 */
+  let pendingRef = "";
+
   async function useAssetRoot(root, docPath) {
     source.root = root;
     source.docPath = docPath || source.fileName;
     const eng = await ensureEngine();
     await eng.loadAssets();
     schedulePersistSession();
+    const ref = pendingRef;
+    pendingRef = "";
+    if (ref) await openRef(ref);
   }
 
   async function pickAssetRoot() {
@@ -976,6 +990,81 @@
     void useAssetRoot({ read: async (path) => files.get(path) || null }, at);
   });
 
+  // ---- 正文里的相对链接 ----
+  /** 顺着链接走过的文档；浏览器后退时逐篇回去 */
+  const trail = [];
+
+  /** 记住此刻这篇和滚动位置，返回重新打开它的函数 */
+  function rememberHere() {
+    const here = { ...source };
+    const name = currentName;
+    const y = getScrollY();
+    return async () => {
+      if (here.kind === "handle") await openFromHandle(here.handle, here);
+      else if (here.kind === "mdm") await openMdmDoc({ id: here.mdmId, mode: here.mdmMode, fileName: here.fileName, text: here.watchText });
+      else {
+        Object.assign(source, here);
+        await openText(here.watchText, name);
+      }
+      setScrollY(y);
+    };
+  }
+
+  /** 链接指向的文档 → 打开它的函数；找不到返回 null */
+  async function findLinkedDoc(ref) {
+    if (source.kind === "mdm") {
+      const mode = source.mdmMode;
+      const dir = await getMdmDirHandle();
+      const index = dir
+        ? JSON.parse(await (await (await fileHandleAt(dir, "mdindex.json")).getFile()).text())
+        : await mdmIdbGet("kv", "index");
+      const items = index?.items || [];
+      const path = MP.matchDocRef(source.docPath, ref, items.map((x) => x.fileName));
+      const item = path && items.find((x) => x.fileName === path);
+      return item ? () => openMdmDoc({ id: item.id, mode, fileName: path, text: "" }) : null;
+    }
+    const root = source.root;
+    for (const path of root ? MP.resolveRefCandidates(source.docPath, ref) : []) {
+      const handle = root.handle && (await fileHandleAt(root.handle, path).catch(() => null));
+      if (handle) return () => openFromHandle(handle, { root, docPath: path });
+      const file = !root.handle && (await root.read(path).catch(() => null));
+      if (file) return () => openFile(file, { root, docPath: path });
+    }
+    return null;
+  }
+
+  async function openRef(ref) {
+    const name = MP.decodeRef(ref.replace(/[?#].*$/, ""));
+    const open = window.DevToolsMdReadPreview.isDocRef(ref) ? await findLinkedDoc(ref).catch(() => null) : null;
+    if (!open) {
+      if (source.kind !== "mdm" && !source.root) {
+        pendingRef = ref;
+        assetText.textContent = `要打开「${name}」，先选一次本文所在的文件夹（浏览器不允许网页自动读同目录文件）。`;
+        assetBanner.hidden = false;
+        assetBanner.scrollIntoView({ block: "center" });
+      } else toast(`没找到：${name}`);
+      return;
+    }
+    const back = rememberHere();
+    if ((await open()) === false) {
+      await back();
+      toast(`${name} 是空的`);
+      return;
+    }
+    trail.push(back);
+    history.pushState({ depth: trail.length }, "");
+    const target = F.findHeading(previewEl, ref.split("#")[1]);
+    if (target) target.scrollIntoView({ block: "start" });
+    else setScrollY(0);
+  }
+
+  window.addEventListener("popstate", (e) => {
+    const depth = e.state?.depth || 0;
+    let back = null;
+    while (trail.length > depth) back = trail.pop();
+    void back?.();
+  });
+
   async function ensureEngine() {
     if (engine) return engine;
     const API = window.DevToolsMdReadPreview;
@@ -987,19 +1076,17 @@
       resolveAsset: resolveAssetBlob,
       onMissing: showMissingAssets,
       onTaskToggle: toggleTaskInCurrentDoc,
+      onOpenRef: (ref) => void openRef(ref),
     });
     await engine.ready();
     return engine;
   }
 
-  async function openText(text, name, opts = {}) {
+  /** 渲染并切到阅读界面；调用前先把 source 设好 */
+  async function openText(text, name, { preserveScroll = false } = {}) {
     setError("");
     const src = String(text || "");
-    if (!src.trim()) {
-      setError("文件为空");
-      return;
-    }
-    if (!opts.keepSource) clearWatchSource();
+    if (isBlank(src)) return;
     currentName = String(name || "document.md").replace(/^.*[\\/]/, "") || "document.md";
     if (!source.fileName) source.fileName = currentName;
     if (!source.docPath) source.docPath = source.fileName;
@@ -1009,23 +1096,23 @@
     if (titleEl) titleEl.textContent = doc.title || currentName.replace(/\.(md|markdown|txt)$/i, "") || currentName;
     if (assetBanner) assetBanner.hidden = true;
     showDocUi(true);
-    const keepScroll = Boolean(opts.preserveScroll);
-    const y = keepScroll ? getScrollY() : 0;
+    const y = preserveScroll ? getScrollY() : 0;
     try {
       const eng = await ensureEngine();
       await eng.render(doc.body);
-      if (keepScroll) {
+      if (preserveScroll) {
         setScrollY(y);
         requestAnimationFrame(() => setScrollY(y));
       }
-      if (!opts.skipPersist) schedulePersistSession();
+      schedulePersistSession();
     } catch (err) {
       setError(err?.message || String(err));
       showDocUi(false);
     }
   }
 
-  async function openFile(file, opts = {}) {
+  /** @param {{ root?: object|null, docPath?: string }} [place] 已知的图片根目录与文档位置 */
+  async function openFile(file, place = {}) {
     if (!file) return;
     const name = file.name || "document.md";
     if (!/\.(md|markdown|txt)$/i.test(name) && !/^text\//i.test(file.type || "")) {
@@ -1033,16 +1120,16 @@
       return;
     }
     const text = await readTextFile(file);
-    if (!opts.keepSource) {
-      // <input>/无 handle：无法再读盘，清掉跟盘源
-      clearWatchSource();
-      source.kind = "blob";
-      source.fileName = name;
-      source.docPath = name;
-      source.fileMtime = file.lastModified || 0;
-      source.watchText = text;
-    }
-    await openText(text, name, { keepSource: true });
+    if (isBlank(text)) return false;
+    // <input>/无 handle：无法再读盘，清掉跟盘源
+    clearWatchSource();
+    source.kind = "blob";
+    source.fileName = name;
+    source.docPath = place.docPath || name;
+    source.root = place.root || null;
+    source.fileMtime = file.lastModified || 0;
+    source.watchText = text;
+    await openText(text, name);
   }
 
   fileInput?.addEventListener("change", () => {
@@ -1074,7 +1161,7 @@
     clearWatchSource();
     source.kind = "blob";
     source.watchText = text;
-    await openText(text, "clipboard.md", { keepSource: true });
+    await openText(text, "clipboard.md");
   }
 
   async function pasteMarkdownText() {
@@ -1211,6 +1298,17 @@
     source.watchText = String(text ?? "");
   }
 
+  /** 打开文档管理里的一篇：以库里全文为准，读不到才用传来的正文。都没有返回 false */
+  async function openMdmDoc(doc) {
+    useMdmSource(doc);
+    const full = await readMdmDocText().catch(() => null);
+    if (full?.trim()) source.watchText = full;
+    if (!source.watchText.trim()) return false;
+    await openText(source.watchText, doc.fileName);
+    startExternalWatch();
+    return true;
+  }
+
   function consumeHandoff() {
     const handoff = takeHandoff();
     if (!handoff) return false;
@@ -1231,7 +1329,7 @@
         const full = await readMdmDocText().catch(() => null);
         if (full?.trim()) source.watchText = full;
       }
-      await openText(source.watchText, name, { keepSource: true });
+      await openText(source.watchText, name);
       if (source.kind === "mdm") startExternalWatch();
     })();
     return true;
@@ -1273,12 +1371,8 @@
         return true;
       }
       if (sess.kind === "mdm" && (sess.mdmId || sess.fileName)) {
-        useMdmSource({ id: sess.mdmId, mode: sess.mdmMode, fileName: name, fileMtime: sess.fileMtime, text: sess.text });
-        const full = await readMdmDocText().catch(() => null);
-        if (full?.trim()) source.watchText = full;
-        if (!source.watchText.trim()) return false;
-        await openText(source.watchText, name, { keepSource: true });
-        startExternalWatch();
+        const doc = { id: sess.mdmId, mode: sess.mdmMode, fileName: name, fileMtime: sess.fileMtime, text: sess.text };
+        if (!(await openMdmDoc(doc))) return false;
         toast("已恢复并加载最新内容");
         return true;
       }
@@ -1290,7 +1384,7 @@
         source.root = root;
         source.fileMtime = Number(sess.fileMtime) || 0;
         source.watchText = String(sess.text || "");
-        await openText(source.watchText, name, { keepSource: true });
+        await openText(source.watchText, name);
         toast("已恢复上次阅读内容");
         return true;
       }

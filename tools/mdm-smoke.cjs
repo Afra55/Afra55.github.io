@@ -695,7 +695,9 @@ async function folderModeChecks(page) {
   assert((await read("未命名.md")) === null, "blank draft must not be written");
   await page.click("#mdm-mode-preview");
   await page.waitForFunction(() => document.querySelector("#mdm-preview img")?.naturalWidth === 40, { timeout: 10000 });
-  assert(await page.$("#mdm-preview a[data-mdm-open]"), "relative doc link should resolve");
+  await page.click("#mdm-preview a[data-mdm-open]");
+  await page.waitForFunction(() => document.getElementById("mdm-title").value === "甲", { timeout: 10000 });
+  await open("丙");
   // 本机确认框直接同意
   page.once("dialog", (d) => d.accept());
   await page.click("#mdm-tools-toggle");

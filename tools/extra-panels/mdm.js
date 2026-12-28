@@ -1747,28 +1747,6 @@
 
     /** 超大文档：仍默认渲染（不再卡「仍然渲染一次」）；仅拉长去抖并弱化小地图 */
     const LARGE_DOC_CHARS = 120000;
-    // 预览内的锚点链接（如目录 #标题）：拦截掉，避免改 location.hash 被 SPA 路由当成「切换工具」
-    els.preview?.addEventListener("click", (e) => {
-      const a = e.target.closest?.('a[href^="#"]');
-      if (!a) return;
-      const raw = (a.getAttribute("href") || "").slice(1);
-      if (!raw) return;
-      e.preventDefault();
-      e.stopPropagation();
-      let decoded = raw;
-      try { decoded = decodeURIComponent(raw); } catch (_) {}
-      let target = null;
-      try {
-        target = els.preview.querySelector(`#${CSS.escape(decoded)}`);
-      } catch (_) {}
-      // 目录链接的 #标题 可能与 slugify 后的 id 不一致（如标题含空格/标点）→ 按标题文本兜底匹配
-      if (!target) {
-        const want = decoded.trim();
-        target = [...els.preview.querySelectorAll("h1,h2,h3,h4,h5,h6")].find((h) => (h.textContent || "").trim() === want);
-      }
-      if (!target) target = els.preview.querySelector(`[id="${raw}"]`);
-      if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
-    });
     function schedulePreview() {
       window.clearTimeout(state.previewTimer);
       // 按文档大小自适应去抖：长文渲染更贵，延长等待
@@ -4126,6 +4104,13 @@
       updateItemClasses();
       renderMeta();
       closeSideDrawer();
+    }
+
+    /** 从正文链接打开；带 #标题 的打开后定位过去 */
+    async function openLinkedDoc(id, ref) {
+      await openDoc(id);
+      const hash = String(ref || "").split("#")[1];
+      if (hash && state.currentId === id) F.findHeading(els.preview, hash)?.scrollIntoView({ block: "start" });
     }
 
     /** @param {{ auto?: boolean }} [opts] auto：空库自动给的白纸，没动过就不算未保存 */
@@ -8506,19 +8491,22 @@
         openImageTools(img);
         return;
       }
-      const anchor = e.target.closest?.('a[href^="#"]');
-      if (anchor) {
-        let id = (anchor.getAttribute("href") || "").slice(1);
-        try { id = decodeURIComponent(id); } catch (_) {}
-        let target = id ? document.getElementById(id) : null;
-        if (!target) {
-          const want = id.trim();
-          target = [...els.preview.querySelectorAll("h1,h2,h3,h4,h5,h6")].find((h) => (h.textContent || "").trim() === want);
-        }
-        if (target && els.preview.contains(target)) {
-          e.preventDefault();
-          target.scrollIntoView({ behavior: "smooth", block: "start" });
-        }
+      const link = e.target.closest?.("a[href]");
+      if (link?.dataset.mdmOpen) {
+        e.preventDefault();
+        void openLinkedDoc(link.dataset.mdmOpen, link.dataset.mdRef);
+        return;
+      }
+      if (link?.dataset.mdRef && !link.dataset.mdmAsset) {
+        // 没解析出来的相对链接：放行会打开站点下的 404 页
+        e.preventDefault();
+        toast(`库里没找到：${MP.decodeRef(link.dataset.mdRef)}`);
+        return;
+      }
+      if (link?.getAttribute("href").startsWith("#")) {
+        // 一律拦下：location.hash 变了会被整站当成「切换工具」
+        e.preventDefault();
+        F.findHeading(els.preview, link.getAttribute("href").slice(1))?.scrollIntoView({ behavior: "smooth", block: "start" });
         return;
       }
       const cb = e.target.closest?.("input.mdm-task-cb");
@@ -8542,12 +8530,7 @@
             syncOutlineActive();
           });
         }
-        return;
       }
-      const a = e.target.closest?.("a[data-mdm-open]");
-      if (!a) return;
-      e.preventDefault();
-      void openDoc(a.dataset.mdmOpen);
     });
     els.backlinks?.addEventListener("click", (e) => {
       const b = e.target.closest?.("[data-backlink]");

@@ -936,20 +936,6 @@
     lb.open("img", info, "图片 · 滚轮缩放 · 拖动平移 · 下载为原文件");
   }
 
-  /** 目录链接 → 标题：先按 id，再按 GitHub 写法（小写、去标点、空格变 -）比对 */
-  function findHeading(root, hash) {
-    const want = MP.decodeRef(hash).trim();
-    if (!want) return null;
-    const norm = (t) => String(t || "").trim().toLowerCase().replace(/[^\p{L}\p{N}\s_-]/gu, "").replace(/\s+/g, "-");
-    const heads = [...root.querySelectorAll("h1,h2,h3,h4,h5,h6")];
-    return (
-      root.querySelector(`#${CSS.escape(want)}`) ||
-      heads.find((h) => (h.textContent || "").trim() === want) ||
-      heads.find((h) => norm(h.textContent) === norm(want)) ||
-      null
-    );
-  }
-
   function bindPreviewClicks(root, lb, toast, hooks) {
     const onTaskToggle = typeof hooks?.onTaskToggle === "function" ? hooks.onTaskToggle : null;
     root.addEventListener("click", (e) => {
@@ -1059,8 +1045,15 @@
         }
         return;
       }
-      const anchor = e.target.closest?.('a[href^="#"]');
-      const target = anchor && findHeading(root, anchor.getAttribute("href").slice(1));
+      const link = e.target.closest?.("a[href]");
+      if (link?.dataset.mdRef && !link.dataset.mdreadAsset) {
+        // 没换成 blob 的相对链接：放行会把阅读页顶成站点的 404
+        e.preventDefault();
+        hooks.onOpenRef?.(link.dataset.mdRef);
+        return;
+      }
+      const href = link?.getAttribute("href") || "";
+      const target = href.startsWith("#") && F.findHeading(root, href.slice(1));
       if (!target) return;
       e.preventDefault();
       target.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -1073,6 +1066,8 @@
       openImgLightbox(lb, img, toast);
     });
   }
+
+  const isDocRef = (ref) => /\.(md|markdown)$/i.test(String(ref || "").replace(/[?#].*$/, ""));
 
   /**
    * 把相对路径媒体换成 blob URL。
@@ -1087,6 +1082,7 @@
       [...root.querySelectorAll("[data-md-ref]")].map(async (el) => {
         const ref = el.getAttribute("data-md-ref");
         const isLink = el.tagName === "A";
+        if (isLink && isDocRef(ref)) return; // 点了再在本页打开
         const hit = resolveAsset ? await resolveAsset(ref).catch(() => null) : null;
         if (hit) {
           if (!urlCache.has(hit.path)) urlCache.set(hit.path, URL.createObjectURL(hit.blob));
@@ -1122,7 +1118,8 @@
    *   toast?: (s:string)=>void,
    *   resolveAsset?: (ref: string) => Promise<{ path: string, blob: Blob }|null>,
    *   onMissing?: (refs: string[]) => void,
-   *   onTaskToggle?: (index:number, wantChecked:boolean) => boolean|Promise<boolean|void>
+   *   onTaskToggle?: (index:number, wantChecked:boolean) => boolean|Promise<boolean|void>,
+   *   onOpenRef?: (ref: string) => void
    * }} opts
    */
   function createPreview(opts) {
@@ -1133,7 +1130,7 @@
     let md = null;
     let renderSeq = 0;
     const lb = createLightbox(toast);
-    bindPreviewClicks(preview, lb, toast, { onTaskToggle: opts.onTaskToggle });
+    bindPreviewClicks(preview, lb, toast, { onTaskToggle: opts.onTaskToggle, onOpenRef: opts.onOpenRef });
 
     outline?.addEventListener("click", (e) => {
       const btn = e.target.closest?.("[data-id]");
@@ -1194,5 +1191,5 @@
     };
   }
 
-  window.DevToolsMdReadPreview = { createPreview, ensureVendors, escapeHtml, slugify, resolvePreviewAssets };
+  window.DevToolsMdReadPreview = { createPreview, ensureVendors, escapeHtml, slugify, resolvePreviewAssets, isDocRef };
 })();

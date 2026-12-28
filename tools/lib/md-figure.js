@@ -574,6 +574,23 @@
     return tpl.content;
   }
 
+  /** 页内锚点 → 元素：先按 id，再按标题原文，最后只比文字和数字（GitHub 会转小写、去标点、空格变 -） */
+  function findHeading(root, hash) {
+    let want = String(hash || "").trim();
+    try {
+      want = decodeURIComponent(want).trim();
+    } catch (_) {}
+    if (!want) return null;
+    const bare = (t) => String(t || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+    const heads = [...root.querySelectorAll("h1,h2,h3,h4,h5,h6")];
+    return (
+      root.querySelector(`#${CSS.escape(want)}`) ||
+      heads.find((h) => (h.textContent || "").trim() === want) ||
+      heads.find((h) => bare(want) && bare(h.textContent) === bare(want)) ||
+      null
+    );
+  }
+
   /** 页面里可当图表放大 / 下载的内联 SVG（不含 KaTeX、Mermaid 与图标大小的） */
   function inlineSvgFigures(root) {
     return [...root.querySelectorAll("svg")].filter((svg) => {
@@ -613,6 +630,7 @@
     allowSvgDataImages,
     sanitizeHtml,
     parkRelativeAssets,
+    findHeading,
     inlineSvgFigures,
   };
   if (typeof window !== "undefined") window.DevToolsMdFigure = api;
