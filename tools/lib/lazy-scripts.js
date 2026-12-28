@@ -370,6 +370,7 @@
     if (EXTRA_MEDIA_TOOLS.has(id) && !window.DevToolsExtraMedia) return false;
     if (EXTRA_PANEL_IDS.has(id) && !window.__devtoolsExtraCore) return false;
     if (id === "diff" && !window.DiffCore) return false;
+    if (id === "about" && !window.DevToolsAbout) return false;
     if (id === "memo" && !window.DevToolsMemo) return false;
     if (id === "lanboard" && !window.DevToolsLanBoard) return false;
     if (id === "qrcode" && !window.DevToolsCodeScan && !scriptLikelyLoaded("./lib/code-scan.js")) return false;
@@ -383,6 +384,7 @@
     if (readyTools.has(id)) return true;
     if (!toolRuntimeOk(id)) return false;
     if (id === "diff" && !scriptLikelyLoaded("./diff.js")) return false;
+    if (id === "about" && !scriptLikelyLoaded("./about.js")) return false;
     if (TOOL_FILES[id] && !scriptLikelyLoaded(TOOL_FILES[id])) return false;
     return true;
   }
@@ -982,6 +984,7 @@
     run = (async () => {
     if (id === "about") {
       report(0.2, "加载关于页…");
+      await loadScript("./lib/oss-deps.js");
       await loadScript("./about.js");
       report(1, "关于页已就绪");
       markToolReady(id);

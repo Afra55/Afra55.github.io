@@ -945,6 +945,18 @@
     return null;
   }
 
+  /** PlantUML 的 !include 和本地图片：路径规则与正文图片相同，只读当前文件夹 */
+  async function readChartLocal(ref, from) {
+    const paths = MP.resolveRefCandidates(from || source.docPath || source.fileName, ref);
+    const read = source.kind === "mdm" ? readAssetFromMdm : source.root?.read;
+    if (!read) return null;
+    for (const path of paths) {
+      const blob = await read(path).catch(() => null);
+      if (blob) return { path, blob };
+    }
+    return null;
+  }
+
   // ---- 本地文件的图片：浏览器不给「同目录」权限，一次选整个文件夹最省事 ----
   const assetBanner = $("#mr-assets");
   const assetText = $("#mr-assets-text");
@@ -1037,6 +1049,7 @@
     source.docPath = docPath || source.fileName;
     const eng = await ensureEngine();
     await eng.loadAssets();
+    await eng.redrawCharts();
     schedulePersistSession();
     const ref = pendingRef;
     pendingRef = "";
@@ -1330,6 +1343,7 @@
       outline: outlineBody,
       toast,
       resolveAsset: resolveAssetBlob,
+      chartContext: () => ({ docPath: source.docPath || source.fileName, read: readChartLocal }),
       onMissing: showMissingAssets,
       onTaskToggle: toggleTaskInCurrentDoc,
       onOpenRef: (ref) => void openRef(ref),

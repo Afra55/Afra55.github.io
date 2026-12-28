@@ -50,6 +50,15 @@ t("样式覆盖拖放区与空态氛围", () => {
   assert.ok(css.includes("body:not(.has-doc)"));
 });
 
+t("空态写明图表、文件夹和做不到的事", () => {
+  assert.ok(html.includes("empty-support"));
+  assert.ok(html.includes("PlantUML"));
+  assert.ok(html.includes("打开文件夹"));
+  assert.ok(html.includes("二维码"));
+  assert.ok(html.includes("瓦片地图"));
+  assert.ok(css.includes(".empty-support"));
+});
+
 t("空态可打开 / 粘贴", () => {
   assert.ok(js.includes("bindPick(emptyZone)"));
   assert.ok(js.includes("pasteMarkdownText"));

@@ -317,6 +317,16 @@ body.is-dragging .empty-zone {
   font-size: 0.86rem;
   color: var(--muted);
 }
+.empty-support {
+  width: 100%;
+  margin: 0.15rem 0 0;
+  text-align: left;
+  color: var(--muted);
+  font-size: 0.8rem;
+  line-height: 1.45;
+}
+.empty-support p { margin: 0 0 0.4rem; }
+.empty-support p:last-child { margin-bottom: 0; }
 .empty-actions {
   display: flex;
   flex-wrap: wrap;

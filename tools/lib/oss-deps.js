@@ -7,7 +7,7 @@
 
   /** @type {{ updated: string, groups: Array<{ id: string, label: string, items: OssItem[] }> }} */
   const OSS_DEPS = {
-    updated: "2026-12-28",
+    updated: "2026-12-29",
     groups: [
       {
         id: "vendor",
@@ -76,6 +76,54 @@
             repo: "https://github.com/plantuml/plantuml",
             usedIn: "Markdown 阅读 / 文档管理 · 图表（按需加载）",
             path: "tools/vendor/mdcharts/plantuml.js",
+          },
+          {
+            name: "Twemoji（PlantUML emoji.js）",
+            version: "PlantUML 1.2026.10",
+            license: "CC-BY-4.0",
+            repo: "https://github.com/jdecked/twemoji",
+            usedIn: "Markdown 阅读 / 文档管理 · PlantUML 表情。Twemoji 图形由 Twitter / Twemoji 项目提供，按 CC-BY 4.0 署名",
+            path: "tools/vendor/mdcharts/emoji.js",
+          },
+          {
+            name: "C4-PlantUML",
+            version: "2.14.0",
+            license: "MIT",
+            repo: "https://github.com/plantuml-stdlib/C4-PlantUML",
+            usedIn: "Markdown 阅读 / 文档管理 · PlantUML 标准库（按需加载）",
+            path: "tools/vendor/mdcharts/c4.min.js",
+          },
+          {
+            name: "Azure-PlantUML",
+            version: "2.2.0",
+            license: "MIT",
+            repo: "https://github.com/plantuml-stdlib/Azure-PlantUML",
+            usedIn: "Markdown 阅读 / 文档管理 · PlantUML 标准库（按需加载）",
+            path: "tools/vendor/mdcharts/azure.min.js",
+          },
+          {
+            name: "Archimate-PlantUML",
+            version: "3.2.2",
+            license: "MIT",
+            repo: "https://github.com/plantuml-stdlib/Archimate-PlantUML",
+            usedIn: "Markdown 阅读 / 文档管理 · PlantUML 标准库（按需加载）",
+            path: "tools/vendor/mdcharts/archimate.min.js",
+          },
+          {
+            name: "EIP-PlantUML",
+            version: "1.0.0",
+            license: "MIT",
+            repo: "https://github.com/plantuml-stdlib/EIP-PlantUML",
+            usedIn: "Markdown 阅读 / 文档管理 · PlantUML 标准库（按需加载）",
+            path: "tools/vendor/mdcharts/eip.min.js",
+          },
+          {
+            name: "Natural Earth 世界轮廓",
+            version: "110m",
+            license: "Public Domain",
+            repo: "https://www.naturalearthdata.com/",
+            usedIn: "Markdown 阅读 / 文档管理 · Plotly 世界轮廓（choropleth / scattergeo）",
+            path: "tools/vendor/mdcharts/world_110m.json",
           },
           {
             name: "Viz.js (Graphviz)",

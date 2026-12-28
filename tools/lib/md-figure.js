@@ -357,12 +357,12 @@
   }
 
   /** 画一张非 Mermaid 图表，返回 SVG 文本 */
-  async function renderChart(kind, source, scheme, width, lang) {
+  async function renderChart(kind, source, scheme, width, lang, ctx) {
     const lib = await ensureCharts();
     let timer;
     try {
       return await Promise.race([
-        lib.render(kind, source, scheme, width, lang),
+        lib.render(kind, source, scheme, width, lang, ctx),
         new Promise((_, rej) => (timer = setTimeout(() => rej(new Error("渲染超时")), 60000))),
       ]);
     } finally {
