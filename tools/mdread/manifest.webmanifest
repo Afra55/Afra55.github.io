@@ -11,8 +11,8 @@
   "display_override": ["standalone", "fullscreen", "browser"],
   "launch_handler": { "client_mode": ["focus-existing", "navigate-existing", "auto"] },
   "orientation": "any",
-  "background_color": "#0b1320",
-  "theme_color": "#0b1320",
+  "background_color": "#FAF7F2",
+  "theme_color": "#FAF7F2",
   "categories": ["utilities", "productivity"],
   "icons": [
     {

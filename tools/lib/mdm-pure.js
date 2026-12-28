@@ -67,6 +67,11 @@
     "__macosx",
   ]);
 
+  /** 导入时连资源也不要的目录；assets/ 里的 .md 不当文档，但图片必须跟着走 */
+  function isMdmSkippedAssetDir(name) {
+    return isMdmSkippedScanDir(name) && String(name || "").trim().toLowerCase() !== "assets";
+  }
+
   /** 重新扫描默认最大深度（根=0）；防异常深链 */
   const MDM_RESCAN_MAX_DEPTH = 32;
 
@@ -94,6 +99,12 @@
     if (parts.length < 2) return false;
     // 中间目录段（不含根夹名、不含文件名）
     return parts.slice(1, -1).some((p) => isMdmSkippedScanDir(p));
+  }
+
+  /** 导入时该文件能否当「被引用的资源」：只挡 .trash/.git 等，放行 assets/ */
+  function shouldSkipImportAsset(relPath) {
+    const parts = String(relPath || "").replace(/\\/g, "/").split("/").filter((p) => p && p !== ".");
+    return parts.slice(1, -1).some((p) => isMdmSkippedAssetDir(p));
   }
 
   /**
@@ -280,23 +291,147 @@
     };
   }
 
-  /** 收集正文里引用的本地资源相对路径（图片 / 普通链接 / src·href，去重） */
-  function collectRefs(text) {
-    const refs = new Set();
-    const s = String(text || "");
-    const patterns = [
-      /!\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, // 图片
-      /(?<!!)\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, // 普通链接（附件）
-      /(?:src|href)\s*=\s*["']([^"']+)["']/gi, // HTML 媒体/链接
-    ];
-    for (const re of patterns) {
-      let m;
-      while ((m = re.exec(s))) {
-        const clean = sanitizeRelPath(m[1]);
-        if (clean) refs.add(clean);
+  /** 渲染后的 src/href 会被百分号编码（中文、空格）：读文件前还原；坏编码原样返回 */
+  function decodeRef(ref) {
+    const s = String(ref || "");
+    try {
+      return decodeURIComponent(s);
+    } catch (_) {
+      return s;
+    }
+  }
+
+  /** 写回 Markdown 目标时，只编码会截断语法的字符，中文保持可读 */
+  function encodeRefPath(path) {
+    return String(path || "")
+      .replace(/%(?=[0-9a-f]{2})/gi, "%25")
+      .replace(/[\s()<>"#?]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}`);
+  }
+
+  function dirOfPath(path) {
+    const s = String(path || "").replace(/\\/g, "/").replace(/^\/+/, "");
+    const i = s.lastIndexOf("/");
+    return i >= 0 ? s.slice(0, i) : "";
+  }
+
+  function baseOfPath(path) {
+    return String(path || "").replace(/\\/g, "/").split("/").pop() || "";
+  }
+
+  /** 从 dir 出发归一相对路径（支持 ..）；越过库根或为空返回 null */
+  function joinRelPath(dir, ref) {
+    const out = String(dir || "").split("/").filter(Boolean);
+    for (const part of String(ref || "").replace(/\\/g, "/").split("/")) {
+      if (!part || part === ".") continue;
+      if (part.includes("\0")) return null;
+      if (part === "..") {
+        if (!out.length) return null;
+        out.pop();
+      } else out.push(part);
+    }
+    return out.length ? out.join("/") : null;
+  }
+
+  /**
+   * 正文里的相对引用 → 库内候选路径（按优先级）。
+   * 先按文档所在目录解析（与 VS Code / GitHub 一致），再按库根解析（旧文档与早期插入附件的写法）。
+   */
+  function resolveRefCandidates(docPath, ref) {
+    const bare = String(ref || "").trim().replace(/^<|>$/g, "").replace(/[?#].*$/, "");
+    if (!bare || !isRelativeRef(bare) || /^[a-z][a-z0-9+.-]*:/i.test(bare)) return [];
+    const forms = [decodeRef(bare), bare];
+    const roots = bare.startsWith("/") ? [""] : [dirOfPath(docPath), ""];
+    const out = [];
+    for (const root of roots) {
+      for (const form of forms) {
+        const path = joinRelPath(root, form);
+        if (path && !out.includes(path)) out.push(path);
       }
     }
-    return [...refs];
+    return out;
+  }
+
+  /** 从 fromDoc 所在目录指向库内 toPath 的相对写法 */
+  function relativeRef(fromDoc, toPath) {
+    const from = dirOfPath(fromDoc).split("/").filter(Boolean);
+    const to = String(toPath || "").split("/").filter(Boolean);
+    let i = 0;
+    while (i < from.length && i < to.length - 1 && from[i] === to[i]) i += 1;
+    return [...from.slice(i).map(() => ".."), ...to.slice(i)].join("/");
+  }
+
+  /** 围栏与行内代码换成等长空白：里面的示例链接不算引用，且不打乱偏移 */
+  function maskCode(text) {
+    const blank = (m) => m.replace(/[^\n]/g, " ");
+    return String(text || "")
+      .replace(/^[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^[ \t]*\1[`~]*[ \t]*$|$(?![\s\S]))/gm, blank)
+      .replace(/(`+)(?!`)[^\n]*?[^`\n]\1(?!`)/g, blank);
+  }
+
+  /** 找出全部链接目标及偏移：行内链接/图片（含 <带空格>）、引用式定义、HTML src/href/poster */
+  function scanRefs(text) {
+    const src = maskCode(text);
+    const hits = [];
+    const add = (raw, end, html) => {
+      const wrapped = raw.startsWith("<") && raw.endsWith(">");
+      hits.push({ raw: wrapped ? raw.slice(1, -1) : raw, start: end - raw.length, end, wrapped, html });
+    };
+    const dest = "(<[^<>\\n]+>|[^\\s()<>]+(?:\\([^\\s()<>]*\\)[^\\s()<>]*)*)";
+    for (const re of [
+      new RegExp(`\\]\\(\\s*${dest}`, "g"),
+      new RegExp(`^[ \\t]{0,3}\\[(?!\\^)[^\\]\\n]+\\]:[ \\t]*${dest}`, "gm"),
+    ]) {
+      let m;
+      while ((m = re.exec(src))) add(m[1], m.index + m[0].length, false);
+    }
+    const attr = /\b(?:src|href|poster)\s*=\s*(?:"([^"\n]*)"|'([^'\n]*)')/gi;
+    let m;
+    while ((m = attr.exec(src))) add(m[1] ?? m[2] ?? "", m.index + m[0].length - 1, true);
+    return hits.filter((h) => h.raw).sort((a, b) => a.start - b.start);
+  }
+
+  /** 正文里的相对引用原文（去重，未归一）；要落到文件用 resolveRefCandidates */
+  function collectRawRefs(text) {
+    return [...new Set(scanRefs(text).map((h) => h.raw))].filter(
+      (r) => isRelativeRef(r) && !/^[a-z][a-z0-9+.-]*:/i.test(r)
+    );
+  }
+
+  /** 收集正文里引用的本地资源相对路径（图片 / 普通链接 / src·href，去重） */
+  function collectRefs(text) {
+    return [...new Set(collectRawRefs(text).map((r) => sanitizeRelPath(decodeRef(r))).filter(Boolean))];
+  }
+
+  /** 逐个改写链接目标：fn(raw) 返回新路径（未编码）或 null 表示不动 */
+  function rewriteRefs(text, fn) {
+    const src = String(text || "");
+    let out = "";
+    let at = 0;
+    let count = 0;
+    for (const h of scanRefs(src)) {
+      if (h.start < at) continue;
+      const next = fn(h.raw);
+      if (next == null || next === h.raw) continue;
+      out += src.slice(at, h.start) + (h.wrapped ? `<${next}>` : h.html ? next.replace(/"/g, "&quot;") : next);
+      at = h.end;
+      count += 1;
+    }
+    return { text: out + src.slice(at), count };
+  }
+
+  /**
+   * 引用指向库里哪篇文档：先按路径精确匹配，再按唯一同名兜底（导入时会把子目录摊平）。
+   * @param {Iterable<string>} docPaths
+   */
+  function matchDocRef(docPath, ref, docPaths) {
+    const all = docPaths instanceof Set ? docPaths : new Set(docPaths || []);
+    const cands = resolveRefCandidates(docPath, ref);
+    const exact = cands.find((c) => all.has(c));
+    if (exact) return exact;
+    if (!cands.length && !/^(?:\.\.\/)+/.test(String(ref || ""))) return null;
+    const base = baseOfPath(decodeRef(String(ref || "").replace(/[?#].*$/, "")));
+    const same = [...all].filter((p) => baseOfPath(p) === base);
+    return same.length === 1 ? same[0] : same.includes(base) ? base : null;
   }
 
   /** 解析光标所在行的 Markdown 表格 → {start,end,grid,cols}；不在表格内返回 null */
@@ -379,38 +514,25 @@
   }
 
   /**
-   * 文档改名后，把其它正文里指向 oldName 的引用改成 newName。
-   * 覆盖 Markdown 链接/图片（含 <...> 与 #锚点、可选标题）与 HTML href/src。
-   * 返回 { text, count }；count 为替换处数。
+   * 文档改名后，把正文里指向 oldPath 的引用改成 newPath（保留 ./、目录写法与 #锚点）。
+   * @param {string} [docPath] 正文所在文档的库内路径
+   * @param {Iterable<string>} [docPaths] 改名前的全部文档路径，用于同名消歧
+   * @returns {{ text: string, count: number }}
    */
-  function replaceDocRefs(text, oldName, newName) {
-    const s = String(text || "");
-    const from = String(oldName || "");
-    const to = String(newName || "");
-    if (!from || !to || from === to) return { text: s, count: 0 };
-    let count = 0;
-    const swap = (target) => {
-      const parts = String(target).split("#");
-      const pathPart = parts[0];
-      const hash = parts.length > 1 ? parts.slice(1).join("#") : "";
-      const base = pathPart.split("/").pop();
-      if (base !== from) return null;
-      count++;
-      const dir = pathPart.slice(0, pathPart.length - base.length);
-      return `${dir}${to}${hash ? `#${hash}` : ""}`;
-    };
-    let out = s.replace(
-      /(\]\(\s*)(<)?([^)\s>]+)(>)?(\s+(?:"[^"]*"|'[^']*'))?(\s*\))/g,
-      (m, pre, lt, tgt, gt, title, post) => {
-        const r = swap(tgt);
-        return r == null ? m : `${pre}${lt || ""}${r}${gt || ""}${title || ""}${post}`;
-      }
-    );
-    out = out.replace(/(\b(?:href|src)\s*=\s*)(["'])([^"']+)\2/gi, (m, pre, q, tgt) => {
-      const r = swap(tgt);
-      return r == null ? m : `${pre}${q}${r}${q}`;
+  function replaceDocRefs(text, oldPath, newPath, docPath = "", docPaths = [oldPath]) {
+    const from = String(oldPath || "");
+    const to = String(newPath || "");
+    if (!from || !to || from === to) return { text: String(text || ""), count: 0 };
+    const all = new Set(docPaths);
+    all.add(from);
+    return rewriteRefs(text, (raw) => {
+      if (matchDocRef(docPath, raw, all) !== from) return null;
+      const [, path, tail] = raw.match(/^([^?#]*)(.*)$/);
+      // 只改文件名时原目录写法照旧；跨目录才重算相对路径
+      const dir = path.slice(0, path.length - baseOfPath(path).length);
+      const next = dirOfPath(from) === dirOfPath(to) ? dir + encodeRefPath(baseOfPath(to)) : encodeRefPath(relativeRef(docPath, to));
+      return next + tail;
     });
-    return { text: out, count };
   }
 
   /** 解析搜索串：支持 tag:xxx（也接受 标签:），返回 { q, tags } */
@@ -449,6 +571,22 @@
     return Boolean(insideForeignObject);
   }
 
+  /** 字节 → 文本：BOM / UTF-8 优先，失败再按 GBK（记事本 ANSI），避免乱码后又被存回去 */
+  function decodeTextSmart(bytes) {
+    const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || 0);
+    if (u8[0] === 0xef && u8[1] === 0xbb && u8[2] === 0xbf) return new TextDecoder("utf-8").decode(u8.subarray(3));
+    if (u8[0] === 0xff && u8[1] === 0xfe) return new TextDecoder("utf-16le").decode(u8.subarray(2));
+    if (u8[0] === 0xfe && u8[1] === 0xff) return new TextDecoder("utf-16be").decode(u8.subarray(2));
+    for (const enc of ["utf-8", "gbk"]) {
+      try {
+        return new TextDecoder(enc, { fatal: true }).decode(u8);
+      } catch (_) {
+        /* 换下一种编码 */
+      }
+    }
+    return new TextDecoder("utf-8").decode(u8);
+  }
+
   /** 比较用：去 BOM、统一换行，避免自写回后 CRLF≠LF 误判为外部修改 */
   function normalizeMdText(text) {
     return String(text ?? "")
@@ -458,65 +596,47 @@
   }
 
   /**
+   * 逐个找出任务项 `- [ ] …`（跳过围栏代码块；含引用块里的）。
+   * 口径必须与预览 DOM 的复选框一致，否则点第 n 个会改到别的行。
+   */
+  function* scanTasks(lines) {
+    let fence = "";
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      const mark = (/^[\s>]*(`{3,}|~{3,})/.exec(line) || [])[1];
+      if (mark) {
+        if (!fence) fence = mark;
+        else if (mark[0] === fence[0] && mark.length >= fence.length) fence = "";
+        continue;
+      }
+      if (fence) continue;
+      const m = /^([\s>]*(?:[-*+]|\d+[.)])\s+)\[([ xX])\](?=\s|$)/.exec(line);
+      if (m) yield { line: i, box: m[1].length + 1, checked: m[2] !== " " };
+    }
+  }
+
+  /**
    * 把正文里第 index 个任务复选框设为 checked（0-based）。
-   * 跳过 fenced 代码块，避免 ``` 里的 `- [ ]` 抢序号。
    * @returns {{ text: string, checked: boolean, index: number, at: number, changed: boolean } | null}
    */
   function setMarkdownTask(text, index, checked) {
     const src = String(text ?? "");
     const want = Number(index);
     if (!Number.isFinite(want) || want < 0) return null;
-    const nextChecked = Boolean(checked);
     const lines = src.split("\n");
-    let inFence = false;
-    let fenceMark = "";
     let seen = 0;
-    let pos = 0;
-    const re = /^(\s*(?:[-*+]|\d+[.)])\s+)\[([ xX])\](.*)$/;
-    for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i];
-      const fence = /^\s*(```|~~~)/.exec(line);
-      if (fence) {
-        const mark = fence[1];
-        if (!inFence) {
-          inFence = true;
-          fenceMark = mark;
-        } else if (line.trim().startsWith(fenceMark)) {
-          inFence = false;
-          fenceMark = "";
-        }
-        pos += line.length + 1;
-        continue;
-      }
-      if (!inFence) {
-        const m = re.exec(line);
-        if (m) {
-          if (seen === want) {
-            const curChecked = String(m[2]).toLowerCase() === "x";
-            const at = pos + m[1].length + 1;
-            if (curChecked === nextChecked) {
-              return {
-                text: src,
-                checked: nextChecked,
-                index: want,
-                at,
-                changed: false,
-              };
-            }
-            const mark = nextChecked ? "x" : " ";
-            lines[i] = `${m[1]}[${mark}]${m[3]}`;
-            return {
-              text: lines.join("\n"),
-              checked: nextChecked,
-              index: want,
-              at,
-              changed: true,
-            };
-          }
-          seen += 1;
-        }
-      }
-      pos += line.length + 1;
+    for (const task of scanTasks(lines)) {
+      if (seen++ !== want) continue;
+      const at = lines.slice(0, task.line).reduce((n, l) => n + l.length + 1, 0) + task.box;
+      const next = Boolean(checked);
+      const changed = task.checked !== next;
+      return {
+        text: changed ? src.slice(0, at) + (next ? "x" : " ") + src.slice(at + 1) : src,
+        checked: next,
+        index: want,
+        at,
+        changed,
+      };
     }
     return null;
   }
@@ -526,38 +646,8 @@
    * @returns {{ text: string, checked: boolean, index: number, at: number, changed: boolean } | null}
    */
   function toggleMarkdownTask(text, index) {
-    const src = String(text ?? "");
-    const want = Number(index);
-    if (!Number.isFinite(want) || want < 0) return null;
-    const lines = src.split("\n");
-    let inFence = false;
-    let fenceMark = "";
-    let seen = 0;
-    const re = /^(\s*(?:[-*+]|\d+[.)])\s+)\[([ xX])\](.*)$/;
-    for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i];
-      const fence = /^\s*(```|~~~)/.exec(line);
-      if (fence) {
-        const mark = fence[1];
-        if (!inFence) {
-          inFence = true;
-          fenceMark = mark;
-        } else if (line.trim().startsWith(fenceMark)) {
-          inFence = false;
-          fenceMark = "";
-        }
-        continue;
-      }
-      if (inFence) continue;
-      const m = re.exec(line);
-      if (!m) continue;
-      if (seen === want) {
-        const nextChecked = String(m[2]).toLowerCase() !== "x";
-        return setMarkdownTask(src, want, nextChecked);
-      }
-      seen += 1;
-    }
-    return null;
+    const now = setMarkdownTask(text, index, true);
+    return now && (now.changed ? now : setMarkdownTask(text, index, false));
   }
 
   /**
@@ -832,6 +922,8 @@
     isMdmSkippedScanDir,
     isMdmMarkdownFileName,
     shouldSkipImportRelPath,
+    isMdmSkippedAssetDir,
+    shouldSkipImportAsset,
     splitSafeRelParts,
     histDirKeyFromFileName,
     collectMdRelPaths,
@@ -839,6 +931,16 @@
     isRelativeRef,
     sanitizeRelPath,
     validateImportMarkdown,
+    decodeRef,
+    encodeRefPath,
+    dirOfPath,
+    baseOfPath,
+    joinRelPath,
+    resolveRefCandidates,
+    relativeRef,
+    collectRawRefs,
+    rewriteRefs,
+    matchDocRef,
     collectRefs,
     parseTableAt,
     buildTable,
@@ -856,6 +958,7 @@
     stripXmlDeclaration,
     guessImageDownloadName,
     measureSvgExportSize,
+    decodeTextSmart,
     normalizeMdText,
     setMarkdownTask,
     toggleMarkdownTask,

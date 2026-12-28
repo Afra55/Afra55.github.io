@@ -1,6 +1,8 @@
 (() => {
   "use strict";
 
+  const F = window.DevToolsMdFigure;
+  const MP = window.DevToolsMdmPure;
   const $ = (sel) => document.querySelector(sel);
   const fileInput = $("#mr-file");
   const errEl = $("#mr-error");
@@ -17,20 +19,33 @@
   const LIVE_KEY = "devtools-mdread-live";
   const READ_THEME_KEY = "devtools-mdread-theme-v1";
   const READ_CUSTOM_KEY = "devtools-mdread-theme-custom-v1";
+  /** light | dark | auto（跟随系统） */
+  const READ_MODE_KEY = "devtools-mdread-mode-v1";
+  /** 浅色 / 深色各自上次选的配色，切明暗时用 */
+  const READ_PAIR_KEY = "devtools-mdread-pair-v1";
+  /** 首屏内联脚本用的成品变量，避免先闪一下纸张色 */
+  const READ_PAINT_KEY = "devtools-mdread-paint-v1";
   const SESSION_IDB = "devtools-mdread";
   const SESSION_IDB_VER = 1;
   const SESSION_KEY = "session-v1";
   let currentName = "";
   let engine = null;
   let hasDoc = false;
-  /** @type {{ kind: "" | "handle" | "mdm" | "blob", handle: FileSystemFileHandle | null, mdmId: string, fileName: string, fileMtime: number, watchText: string }} */
+  /**
+   * watchText 是磁盘上的全文（含 front matter），渲染时才去掉头部。
+   * docPath：文档在图片根目录里的路径；root：本地文件由用户选的图片根目录。
+   * @type {{ kind: "" | "handle" | "mdm" | "blob", handle: FileSystemFileHandle | null, mdmId: string, mdmMode: string, fileName: string, docPath: string, fileMtime: number, watchText: string, root: { read: (path: string) => Promise<Blob|null>, handle?: FileSystemDirectoryHandle } | null }}
+   */
   const source = {
     kind: "",
     handle: null,
     mdmId: "",
+    mdmMode: "",
     fileName: "",
+    docPath: "",
     fileMtime: 0,
     watchText: "",
+    root: null,
   };
   let watchTimer = 0;
   let watchBound = false;
@@ -42,12 +57,14 @@
   let selfWriting = false;
   let ignoreExternalUntil = 0;
 
+  /** 只比正文：文档管理推来的可能不带 front matter */
   function sameMdText(a, b) {
-    const MP = window.DevToolsMdmPure;
-    if (MP && typeof MP.normalizeMdText === "function") {
-      return MP.normalizeMdText(a) === MP.normalizeMdText(b);
-    }
-    return String(a ?? "").replace(/\r\n/g, "\n") === String(b ?? "").replace(/\r\n/g, "\n");
+    const body = (t) => MP.normalizeMdText(MP.parseFrontMatter(String(t ?? "")).body).trim();
+    return body(a) === body(b);
+  }
+
+  async function readTextFile(blob) {
+    return MP.decodeTextSmart(new Uint8Array(await blob.arrayBuffer()));
   }
 
   function markSelfWrite(ms) {
@@ -143,7 +160,10 @@
         v: 1,
         kind: source.kind,
         handle: source.kind === "handle" ? source.handle : null,
+        rootHandle: source.root?.handle || null,
+        docPath: source.docPath || "",
         mdmId: source.mdmId || "",
+        mdmMode: source.mdmMode || "",
         fileName: source.fileName || currentName || "",
         name: currentName || "",
         fileMtime: source.fileMtime || 0,
@@ -164,10 +184,12 @@
 
   /**
    * 护眼取向：偏低对比、少纯黑纯白、暖/中性纸感；默认纸张。
-   * 三档常用 + 更多预置；custom 来自用户色板。
+   * 三档常用 + 更多预置；custom 来自用户色板。面板色由底色推出，冷色主题不会冒出褐色按钮。
    */
   function packTheme(label, scheme, bg0, bg1, ink, muted, accent, link) {
     const isDark = scheme === "dark";
+    const [r, g, b] = F.hexToRgb(ink);
+    const panel = isDark ? F.mixHex(bg0, ink, 0.07) : F.mixHex(bg0, "#ffffff", 0.55);
     return {
       label,
       scheme,
@@ -176,14 +198,14 @@
         "--bg-1": bg1,
         "--ink": ink,
         "--muted": muted,
-        "--line": isDark ? "rgba(231, 229, 228, 0.14)" : "rgba(41, 37, 36, 0.14)",
+        "--line": `rgba(${r}, ${g}, ${b}, ${isDark ? 0.18 : 0.16})`,
         "--accent": accent,
         "--accent-2": accent,
         "--link": link || accent,
         "--link-hover": link || accent,
         "--danger": isDark ? "#F87171" : "#B91C1C",
-        "--panel": isDark ? "rgba(28, 25, 23, 0.9)" : "rgba(255, 252, 248, 0.88)",
-        "--panel-strong": isDark ? "rgba(22, 19, 17, 0.97)" : "rgba(250, 247, 242, 0.97)",
+        "--panel": panel,
+        "--panel-strong": panel,
         "--ok": isDark ? "#4ADE80" : "#15803D",
       },
     };
@@ -209,27 +231,28 @@
 
   const QUICK_THEME_IDS = ["paper", "sepia", "soft"];
 
+  /** scheme 只影响代码高亮与图表配色；"auto" 按背景亮度判断，避免深底配浅色代码 */
   function buildCustomTheme(bg, ink, scheme) {
-    const isDark = scheme === "dark";
-    const muted = isDark ? "#A8A29E" : "#78716C";
-    const accent = isDark ? "#D6A06C" : "#B45309";
-    const bg1 = isDark ? "#292524" : "#F3EEE6";
-    return packTheme("自定义", isDark ? "dark" : "light", bg, bg1, ink, muted, accent, accent);
+    const real = scheme === "dark" || scheme === "light" ? scheme : F.schemeOf(bg);
+    const accent = real === "dark" ? "#D6A06C" : "#B45309";
+    return packTheme("自定义", real, bg, F.mixHex(bg, ink, 0.06), ink, F.mixHex(ink, bg, 0.36), accent, accent);
   }
 
-  function loadCustomTheme() {
+  function readCustomRaw() {
     try {
-      const raw = localStorage.getItem(READ_CUSTOM_KEY);
-      if (!raw) return null;
-      const data = JSON.parse(raw);
+      const data = JSON.parse(localStorage.getItem(READ_CUSTOM_KEY) || "null");
       const bg = String(data?.bg || "").trim();
       const ink = String(data?.ink || "").trim();
-      const scheme = data?.scheme === "dark" ? "dark" : "light";
       if (!/^#[0-9a-fA-F]{6}$/.test(bg) || !/^#[0-9a-fA-F]{6}$/.test(ink)) return null;
-      return buildCustomTheme(bg, ink, scheme);
+      return { bg, ink, scheme: /^(light|dark)$/.test(data?.scheme) ? data.scheme : "auto" };
     } catch (_) {
       return null;
     }
+  }
+
+  function loadCustomTheme() {
+    const raw = readCustomRaw();
+    return raw && buildCustomTheme(raw.bg, raw.ink, raw.scheme);
   }
 
   function saveCustomTheme(bg, ink, scheme) {
@@ -260,10 +283,44 @@
   const customBg = document.getElementById("mr-custom-bg");
   const customInk = document.getElementById("mr-custom-ink");
   const customScheme = document.getElementById("mr-custom-scheme");
+  const customWarn = document.getElementById("mr-custom-warn");
+  const systemDark = window.matchMedia("(prefers-color-scheme: dark)");
 
-  function applyReadTheme(id) {
-    const key = id === "custom" || READ_THEMES[id] ? id : "paper";
+  function getPair() {
+    const pair = { light: "paper", dark: "soft" };
+    try {
+      const saved = JSON.parse(localStorage.getItem(READ_PAIR_KEY) || "{}");
+      for (const scheme of ["light", "dark"]) {
+        const id = saved?.[scheme];
+        if ((id === "custom" && loadCustomTheme()?.scheme === scheme) || READ_THEMES[id]?.scheme === scheme) pair[scheme] = id;
+      }
+    } catch (_) {}
+    return pair;
+  }
+
+  function getThemeMode() {
+    try {
+      const mode = localStorage.getItem(READ_MODE_KEY);
+      if (mode === "auto" || mode === "light" || mode === "dark") return mode;
+    } catch (_) {}
+    return resolveTheme(getReadThemeId()).scheme;
+  }
+
+  /** 该模式下此刻应显示的配色 id */
+  function themeIdForMode(mode) {
+    const scheme = mode === "auto" ? (systemDark.matches ? "dark" : "light") : mode;
+    return getPair()[scheme];
+  }
+
+  /**
+   * @param {string} id 配色
+   * @param {"light"|"dark"|"auto"} [mode] 缺省：跟随系统时选了同明暗的配色仍跟随，选了另一侧则固定下来
+   */
+  function applyReadTheme(id, mode) {
+    const key = (id === "custom" && loadCustomTheme()) || READ_THEMES[id] ? id : "paper";
     const conf = resolveTheme(key);
+    const nextMode =
+      mode || (getThemeMode() === "auto" && conf.scheme === (systemDark.matches ? "dark" : "light") ? "auto" : conf.scheme);
     const root = document.documentElement;
     root.dataset.readTheme = key;
     root.dataset.themeScheme = conf.scheme;
@@ -284,13 +341,36 @@
       btn.classList.toggle("is-active", on);
       btn.setAttribute("aria-selected", on ? "true" : "false");
     });
+    document.querySelectorAll("[data-theme-mode]").forEach((btn) => {
+      const on = btn.getAttribute("data-theme-mode") === nextMode;
+      btn.classList.toggle("is-active", on);
+      btn.setAttribute("aria-checked", on ? "true" : "false");
+    });
     if (themeHint) {
-      themeHint.textContent = `当前：${conf.label} · 可点「更多配色」或大纲底部切换`;
+      themeHint.textContent = `当前：${conf.label}${nextMode === "auto" ? "（跟随系统）" : ""} · 可点「更多配色」或阅读时点「配色」切换`;
     }
     try {
+      const pair = { ...getPair(), [conf.scheme]: key };
+      const paint = (themeId) => {
+        const t = resolveTheme(themeId);
+        return { id: themeId, scheme: t.scheme, vars: t.vars };
+      };
+      localStorage.setItem(READ_PAIR_KEY, JSON.stringify(pair));
+      localStorage.setItem(READ_MODE_KEY, nextMode);
       localStorage.setItem(READ_THEME_KEY, key);
+      localStorage.setItem(READ_PAINT_KEY, JSON.stringify({ light: paint(pair.light), dark: paint(pair.dark), now: conf.scheme }));
     } catch (_) {}
+    void engine?.refreshTheme();
   }
+
+  function setThemeMode(mode) {
+    applyReadTheme(themeIdForMode(mode), mode);
+    if (themeModal && !themeModal.hidden) syncCustomInputs();
+  }
+
+  systemDark.addEventListener("change", () => {
+    if (getThemeMode() === "auto") setThemeMode("auto");
+  });
 
   function paintThemeModalGrid() {
     if (!themeModalGrid) return;
@@ -315,12 +395,23 @@
     themeModalGrid.innerHTML = parts.join("");
   }
 
-  function openThemeModal() {
-    if (!themeModal) return;
-    const cur = resolveTheme(getReadThemeId());
+  /** 自定义色板显示当前配色，便于在它基础上微调 */
+  function syncCustomInputs() {
+    const id = getReadThemeId();
+    const cur = resolveTheme(id);
     if (customBg) customBg.value = cur.vars["--bg-0"].slice(0, 7);
     if (customInk) customInk.value = cur.vars["--ink"].slice(0, 7);
-    if (customScheme) customScheme.value = cur.scheme === "dark" ? "dark" : "light";
+    if (customScheme) customScheme.value = id === "custom" ? readCustomRaw()?.scheme || "auto" : "auto";
+    warnLowContrast();
+  }
+
+  function warnLowContrast() {
+    if (customWarn) customWarn.hidden = F.contrast(customBg?.value, customInk?.value) >= 4;
+  }
+
+  function openThemeModal() {
+    if (!themeModal) return;
+    syncCustomInputs();
     paintThemeModalGrid();
     themeModal.hidden = false;
     document.body.classList.add("theme-modal-open");
@@ -332,7 +423,15 @@
     document.body.classList.remove("theme-modal-open");
   }
 
-  applyReadTheme(getReadThemeId());
+  if (getThemeMode() === "auto") setThemeMode("auto");
+  else applyReadTheme(getReadThemeId());
+
+  document.querySelectorAll("[data-theme-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      setThemeMode(btn.getAttribute("data-theme-mode"));
+      paintThemeModalGrid();
+    });
+  });
 
   document.getElementById("mr-theme")?.addEventListener("click", (e) => {
     const more = e.target?.closest?.("#mr-theme-more");
@@ -347,6 +446,10 @@
     e.stopPropagation();
     applyReadTheme(btn.getAttribute("data-read-theme"));
   });
+
+  document.getElementById("mr-doc-theme-btn")?.addEventListener("click", openThemeModal);
+  customBg?.addEventListener("input", warnLowContrast);
+  customInk?.addEventListener("input", warnLowContrast);
 
   document.getElementById("mr-outline-theme-btn")?.addEventListener("click", (e) => {
     e.preventDefault();
@@ -365,6 +468,7 @@
       // 点预置只换色不关弹框，方便连续对比；关窗外或点 × 再关
       applyReadTheme(chip.getAttribute("data-read-theme"));
       paintThemeModalGrid();
+      syncCustomInputs();
     }
   });
 
@@ -372,7 +476,7 @@
     e.preventDefault();
     const bg = String(customBg?.value || "#FAF7F2");
     const ink = String(customInk?.value || "#292524");
-    const scheme = customScheme?.value === "dark" ? "dark" : "light";
+    const scheme = customScheme?.value || "auto";
     saveCustomTheme(bg, ink, scheme);
     applyReadTheme("custom");
     paintThemeModalGrid();
@@ -385,9 +489,8 @@
   });
 
   window.addEventListener("storage", (e) => {
-    if (e.key === READ_THEME_KEY && e.newValue) {
-      applyReadTheme(e.newValue);
-    }
+    // 另一个阅读窗口换了配色或明暗模式
+    if (e.key === READ_THEME_KEY || e.key === READ_MODE_KEY) applyReadTheme(getReadThemeId(), getThemeMode());
   });
 
   function setError(text) {
@@ -428,9 +531,12 @@
     source.kind = "";
     source.handle = null;
     source.mdmId = "";
+    source.mdmMode = "";
     source.fileName = "";
+    source.docPath = "";
     source.fileMtime = 0;
     source.watchText = "";
+    source.root = null;
     mdmDirHandleTried = false;
     mdmDirHandleCache = null;
   }
@@ -467,13 +573,19 @@
     markSelfWrite(4000);
   }
 
-  async function writeTextToMdmFile(fileName, text) {
+  /** 写回文档管理里的这一篇：文件夹模式写文件（含子目录），本地存储模式写 IndexedDB 并通知文档管理 */
+  async function writeMdmDoc(text) {
+    if (source.mdmMode === "idb") {
+      const updatedAt = Date.now();
+      await mdmIdbPut("docs", source.mdmId, { text, updatedAt });
+      source.fileMtime = updatedAt;
+      mdmChannel?.postMessage({ type: "doc-updated", id: source.mdmId });
+      return;
+    }
     const dir = await getMdmDirHandle();
-    if (!dir) throw new Error("无 MDM 库目录权限");
-    const ok = await ensureHandlePermission(dir, "readwrite");
-    if (!ok) throw new Error("未获得库目录写权限");
-    const fh = await dir.getFileHandle(fileName, { create: false });
-    await writeTextToHandle(fh, text);
+    if (!dir) throw new Error("没有库文件夹的权限");
+    if (!(await ensureHandlePermission(dir, "readwrite"))) throw new Error("未获得库文件夹写权限");
+    await writeTextToHandle(await fileHandleAt(dir, source.fileName), text);
   }
 
   /**
@@ -481,22 +593,8 @@
    * @param {boolean} [wantChecked] 与 DOM 乐观状态对齐；缺省则翻转
    */
   async function toggleTaskInCurrentDoc(index, wantChecked) {
-    const MP = window.DevToolsMdmPure;
-    if (!MP || typeof MP.setMarkdownTask !== "function") {
-      toast("任务切换模块未加载");
-      return false;
-    }
-    let nextChecked = wantChecked;
-    if (typeof nextChecked !== "boolean") {
-      const flipped = typeof MP.toggleMarkdownTask === "function"
-        ? MP.toggleMarkdownTask(source.watchText || "", index)
-        : null;
-      if (!flipped) {
-        toast("未找到对应任务项（可能在代码块内）");
-        return false;
-      }
-      nextChecked = flipped.checked;
-    }
+    const nextChecked =
+      typeof wantChecked === "boolean" ? wantChecked : MP.toggleMarkdownTask(source.watchText || "", index)?.checked;
     const set = MP.setMarkdownTask(source.watchText || "", index, nextChecked);
     if (!set) {
       toast("未找到对应任务项（可能在代码块内）");
@@ -510,32 +608,13 @@
     try {
       if (source.kind === "handle" && source.handle) {
         await writeTextToHandle(source.handle, set.text);
-      } else if (source.kind === "mdm" && source.fileName) {
-        // 库文件可能带 front-matter：按同一目标状态写全文件，勿对已翻转内存再 toggle
-        let full = set.text;
-        try {
-          const blob = await readAssetFromMdm(source.fileName);
-          if (blob) {
-            const disk = await blob.text();
-            const diskSet = MP.setMarkdownTask(disk, index, nextChecked);
-            if (diskSet) full = diskSet.text;
-          }
-        } catch (_) {}
-        await writeTextToMdmFile(source.fileName, full);
+      } else if (source.kind === "mdm") {
+        // 以库里最新全文为准再改这一项，别用阅读页手里的旧文覆盖
+        const disk = await readMdmDocText().catch(() => null);
+        const full = (disk && MP.setMarkdownTask(disk, index, nextChecked)?.text) || set.text;
+        await writeMdmDoc(full);
         source.watchText = full;
-        try {
-          localStorage.setItem(
-            LIVE_KEY,
-            JSON.stringify({
-              id: source.mdmId,
-              fileName: source.fileName,
-              fileMtime: source.fileMtime || Date.now(),
-              text: full,
-              title: currentName.replace(/\.(md|markdown|txt)$/i, ""),
-              t: Date.now(),
-            })
-          );
-        } catch (_) {}
+        pushLive(full);
       }
       schedulePersistSession();
       markSelfWrite(4000);
@@ -548,6 +627,23 @@
     } finally {
       selfWriting = false;
     }
+  }
+
+  /** 告诉同源的其它阅读窗口：这篇已更新 */
+  function pushLive(text) {
+    try {
+      localStorage.setItem(
+        LIVE_KEY,
+        JSON.stringify({
+          id: source.mdmId,
+          fileName: source.fileName,
+          fileMtime: source.fileMtime || Date.now(),
+          text,
+          title: currentName.replace(/\.(md|markdown|txt)$/i, ""),
+          t: Date.now(),
+        })
+      );
+    } catch (_) {}
   }
 
   function startExternalWatch() {
@@ -569,7 +665,7 @@
         const f = await source.handle.getFile();
         const mt = f.lastModified || 0;
         if (!source.fileMtime || mt <= source.fileMtime + 1500) return;
-        const text = await f.text();
+        const text = await readTextFile(f);
         if (sameMdText(text, source.watchText)) {
           source.fileMtime = Math.max(source.fileMtime || 0, mt);
           return;
@@ -609,6 +705,7 @@
       if (!data || String(data.id || "") !== source.mdmId) return false;
       const mt = Number(data.fileMtime) || Number(data.t) || 0;
       const text = String(data.text ?? "");
+      if (data.fileName) source.fileName = source.docPath = String(data.fileName); // 文档管理里可能刚改名
       // 正文相同（含自写回 echo）：只同步 mtime，绝不整页重渲
       if (sameMdText(text, source.watchText)) {
         if (mt) source.fileMtime = Math.max(source.fileMtime || 0, mt);
@@ -617,11 +714,15 @@
       if (shouldIgnoreExternal()) return false;
       applyingLive = true;
       source.fileMtime = mt || Date.now();
-      source.watchText = text;
       const name = data.title
         ? `${String(data.title).replace(/\.(md|markdown|txt)$/i, "")}.md`
         : data.fileName || currentName || "from-mdm.md";
-      void openText(text, name, { keepSource: true, preserveScroll: true }).finally(() => {
+      void (async () => {
+        // 推来的可能只有正文；以库里全文为准，写回时才不会丢 front matter
+        const full = await readMdmDocText().catch(() => null);
+        source.watchText = full != null && sameMdText(full, text) ? full : text;
+        await openText(source.watchText, name, { keepSource: true, preserveScroll: true });
+      })().finally(() => {
         applyingLive = false;
       });
       toast("检测到外部修改，已重新加载");
@@ -631,7 +732,8 @@
     }
   }
 
-  async function openFromHandle(handle) {
+  /** @param {{ root?: object|null, docPath?: string }} [place] 已知的图片根目录与文档位置（恢复会话时） */
+  async function openFromHandle(handle, place = {}) {
     if (!handle) return;
     try {
       const okRead = await ensureHandlePermission(handle, "read");
@@ -642,9 +744,12 @@
       source.kind = "handle";
       source.handle = handle;
       source.mdmId = "";
+      source.mdmMode = "";
       source.fileName = file.name || "";
+      source.root = place.root || null;
+      source.docPath = place.docPath || source.fileName;
       source.fileMtime = file.lastModified || 0;
-      const text = await file.text();
+      const text = await readTextFile(file);
       source.watchText = text;
       await openText(text, file.name || "document.md", { keepSource: true });
       startExternalWatch();
@@ -697,6 +802,7 @@
   let mdmDbPromise = null;
   let mdmDirHandleCache = null;
   let mdmDirHandleTried = false;
+  const mdmChannel = typeof BroadcastChannel === "function" ? new BroadcastChannel("devtools-mdm") : null;
 
   function openMdmIdb() {
     if (mdmDbPromise) return mdmDbPromise;
@@ -720,7 +826,19 @@
     });
   }
 
+  async function mdmIdbPut(store, key, value) {
+    const db = await openMdmIdb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(store, "readwrite");
+      tx.objectStore(store).put(value, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
   async function getMdmDirHandle() {
+    // 本地存储模式的文档不能去旧文件夹里找：同名文件会串台
+    if (source.mdmMode === "idb") return null;
     if (mdmDirHandleTried) return mdmDirHandleCache;
     mdmDirHandleTried = true;
     try {
@@ -745,57 +863,118 @@
     }
   }
 
-  async function readBlobFromDirHandle(root, rel) {
-    const parts = String(rel || "")
-      .split("/")
-      .filter((p) => p && p !== ".");
-    if (!parts.length || !root) throw new Error("空路径");
+  async function fileHandleAt(root, path) {
+    const parts = String(path || "").split("/").filter(Boolean);
+    if (!parts.length) throw new Error("空路径");
     let dir = root;
-    for (let i = 0; i < parts.length - 1; i++) {
-      dir = await dir.getDirectoryHandle(parts[i]);
-    }
-    const fh = await dir.getFileHandle(parts[parts.length - 1]);
-    return await fh.getFile();
+    for (const part of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(part);
+    return dir.getFileHandle(parts[parts.length - 1]);
   }
 
-  async function readAssetFromMdm(rel) {
+  async function readAssetFromMdm(path) {
     const dir = await getMdmDirHandle();
     if (dir) {
       try {
-        return await readBlobFromDirHandle(dir, rel);
+        return await (await fileHandleAt(dir, path)).getFile();
       } catch (_) {
         /* 目录里没有再试 IDB */
       }
     }
-    const rec = await mdmIdbGet("assets", rel);
+    const rec = await mdmIdbGet("assets", path);
     if (!rec) return null;
     return rec instanceof Blob ? rec : new Blob([rec]);
   }
 
-  async function readAssetFromFileParent(rel) {
-    const fh = source.handle;
-    if (!fh || typeof fh.getParent !== "function") return null;
+  /** 库里这篇的最新全文（含 front matter）；读不到返回 null */
+  async function readMdmDocText() {
+    if (source.mdmMode !== "idb") {
+      const dir = await getMdmDirHandle();
+      if (dir && source.fileName) {
+        const file = await (await fileHandleAt(dir, source.fileName)).getFile();
+        source.fileMtime = file.lastModified || source.fileMtime;
+        return readTextFile(file);
+      }
+    }
+    if (!source.mdmId) return null;
+    const rec = await mdmIdbGet("docs", source.mdmId);
+    return rec ? String(rec.text || "") : null;
+  }
+
+  /**
+   * 正文里的相对引用 → 文件。先按文档所在目录，再按根目录；
+   * 用户自选的文件夹可能就是 assets 本身，再按路径尾段找。
+   * @returns {Promise<{ path: string, blob: Blob }|null>}
+   */
+  async function resolveAssetBlob(ref) {
+    const paths = MP.resolveRefCandidates(source.docPath, ref);
+    const read = source.kind === "mdm" ? readAssetFromMdm : source.root?.read;
+    if (!read) return null;
+    if (source.kind !== "mdm") {
+      for (const p of [...paths]) {
+        const parts = p.split("/");
+        for (let i = 1; i < parts.length; i += 1) paths.push(parts.slice(i).join("/"));
+      }
+    }
+    for (const path of new Set(paths)) {
+      const blob = await read(path).catch(() => null);
+      if (blob) return { path, blob };
+    }
+    return null;
+  }
+
+  // ---- 本地文件的图片：浏览器不给「同目录」权限，要用户选一次文件夹 ----
+  const assetBanner = $("#mr-assets");
+  const assetText = $("#mr-assets-text");
+  const dirInput = $("#mr-dir");
+
+  function dirRoot(handle) {
+    return { handle, read: async (path) => (await fileHandleAt(handle, path)).getFile() };
+  }
+
+  function showMissingAssets(refs) {
+    if (!assetBanner) return;
+    const canPick = source.kind === "handle" || source.kind === "blob";
+    assetBanner.hidden = !refs.length || !canPick;
+    if (assetBanner.hidden) return;
+    const names = refs.slice(0, 3).join("、") + (refs.length > 3 ? " …" : "");
+    assetText.textContent = source.root
+      ? `还有 ${refs.length} 个图片 / 媒体没找到：${names}。可换个文件夹再试。`
+      : `本文有 ${refs.length} 个相对路径的图片 / 媒体（${names}）。浏览器不允许网页自动读同目录文件，选一次所在文件夹即可显示。`;
+  }
+
+  async function useAssetRoot(root, docPath) {
+    source.root = root;
+    source.docPath = docPath || source.fileName;
+    const eng = await ensureEngine();
+    await eng.loadAssets();
+    schedulePersistSession();
+  }
+
+  async function pickAssetRoot() {
+    if (typeof window.showDirectoryPicker !== "function") {
+      dirInput?.click();
+      return;
+    }
     try {
-      const parent = await fh.getParent();
-      if (!parent) return null;
-      return await readBlobFromDirHandle(parent, rel);
-    } catch (_) {
-      return null;
+      const dir = await window.showDirectoryPicker({ mode: "read", ...(source.handle ? { startIn: source.handle } : {}) });
+      const at = source.handle ? await dir.resolve(source.handle).catch(() => null) : null;
+      await useAssetRoot(dirRoot(dir), at?.join("/"));
+    } catch (err) {
+      if (err?.name !== "AbortError") setError(err?.message || String(err));
     }
   }
 
-  async function resolveAssetBlob(rel) {
-    const clean = window.DevToolsMdReadPreview?.sanitizeRelPath?.(rel) || String(rel || "").replace(/^\.\//, "");
-    if (!clean) return null;
-    if (source.kind === "mdm") {
-      return await readAssetFromMdm(clean);
-    }
-    if (source.kind === "handle") {
-      return await readAssetFromFileParent(clean);
-    }
-    // 粘贴 / 无 handle 的 File：没有资源根，无法解析相对路径
-    return null;
-  }
+  $("#mr-assets-pick")?.addEventListener("click", () => void pickAssetRoot());
+  $("#mr-assets-close")?.addEventListener("click", () => {
+    assetBanner.hidden = true;
+  });
+  dirInput?.addEventListener("change", () => {
+    const files = new Map([...dirInput.files].map((f) => [f.webkitRelativePath.split("/").slice(1).join("/"), f]));
+    dirInput.value = "";
+    if (!files.size) return;
+    const at = [...files.keys()].find((path) => MP.baseOfPath(path) === source.fileName);
+    void useAssetRoot({ read: async (path) => files.get(path) || null }, at);
+  });
 
   async function ensureEngine() {
     if (engine) return engine;
@@ -805,8 +984,9 @@
       preview: previewEl,
       outline: outlineBody,
       toast,
-      resolveAsset: (rel) => resolveAssetBlob(rel),
-      onTaskToggle: (index, want) => toggleTaskInCurrentDoc(index, want),
+      resolveAsset: resolveAssetBlob,
+      onMissing: showMissingAssets,
+      onTaskToggle: toggleTaskInCurrentDoc,
     });
     await engine.ready();
     return engine;
@@ -822,16 +1002,18 @@
     if (!opts.keepSource) clearWatchSource();
     currentName = String(name || "document.md").replace(/^.*[\\/]/, "") || "document.md";
     if (!source.fileName) source.fileName = currentName;
+    if (!source.docPath) source.docPath = source.fileName;
+    // front matter 是给工具看的元数据，不当正文显示
+    const doc = MP.parseFrontMatter(src);
     document.title = `${currentName} · MD 阅读`;
-    if (titleEl) titleEl.textContent = currentName.replace(/\.(md|markdown|txt)$/i, "") || currentName;
+    if (titleEl) titleEl.textContent = doc.title || currentName.replace(/\.(md|markdown|txt)$/i, "") || currentName;
+    if (assetBanner) assetBanner.hidden = true;
     showDocUi(true);
     const keepScroll = Boolean(opts.preserveScroll);
     const y = keepScroll ? getScrollY() : 0;
     try {
       const eng = await ensureEngine();
-      eng.setResolveAsset?.((rel) => resolveAssetBlob(rel));
-      eng.setOnTaskToggle?.((index, want) => toggleTaskInCurrentDoc(index, want));
-      await eng.render(src);
+      await eng.render(doc.body);
       if (keepScroll) {
         setScrollY(y);
         requestAnimationFrame(() => setScrollY(y));
@@ -850,12 +1032,13 @@
       setError("请选择 Markdown / 纯文本文件");
       return;
     }
-    const text = await file.text();
+    const text = await readTextFile(file);
     if (!opts.keepSource) {
       // <input>/无 handle：无法再读盘，清掉跟盘源
       clearWatchSource();
       source.kind = "blob";
       source.fileName = name;
+      source.docPath = name;
       source.fileMtime = file.lastModified || 0;
       source.watchText = text;
     }
@@ -887,6 +1070,13 @@
   bindPick(emptyZone);
   bindPick(openBtn);
 
+  async function openPasted(text) {
+    clearWatchSource();
+    source.kind = "blob";
+    source.watchText = text;
+    await openText(text, "clipboard.md", { keepSource: true });
+  }
+
   async function pasteMarkdownText() {
     setError("");
     try {
@@ -898,8 +1088,7 @@
         setError("剪贴板没有文本，请先复制 Markdown 后再试");
         return;
       }
-      clearWatchSource();
-      await openText(text, "clipboard.md");
+      await openPasted(text);
     } catch (err) {
       setError(err?.message || "无法读取剪贴板，可改用 Ctrl+V / ⌘V 直接粘贴");
     }
@@ -915,8 +1104,7 @@
     const text = e.clipboardData?.getData("text/plain");
     if (!String(text || "").trim()) return;
     e.preventDefault();
-    clearWatchSource();
-    void openText(text, "clipboard.md");
+    void openPasted(text);
   });
 
   ["dragenter", "dragover"].forEach((type) => {
@@ -1011,47 +1199,56 @@
     }
   }
 
+  /** 切到文档管理里的某一篇（交接 / 恢复会话共用） */
+  function useMdmSource({ id, mode, fileName, fileMtime, text }) {
+    clearWatchSource();
+    source.kind = "mdm";
+    source.mdmId = String(id || "");
+    source.mdmMode = mode === "idb" || mode === "dir" ? mode : "";
+    source.fileName = String(fileName || "");
+    source.docPath = source.fileName;
+    source.fileMtime = Number(fileMtime) || Date.now();
+    source.watchText = String(text ?? "");
+  }
+
   function consumeHandoff() {
     const handoff = takeHandoff();
     if (!handoff) return false;
-    const id = String(handoff.id || "");
-    source.kind = id ? "mdm" : "blob";
-    source.handle = null;
-    source.mdmId = id;
-    source.fileName = String(handoff.fileName || "") || (handoff.title ? `${handoff.title}.md` : "");
-    source.fileMtime = Number(handoff.fileMtime) || Number(handoff.t) || Date.now();
-    source.watchText = String(handoff.text ?? "");
-    // 新交接：允许重新探测 MDM 文件夹权限
-    mdmDirHandleTried = false;
-    mdmDirHandleCache = null;
+    const name = String(handoff.fileName || "") || (handoff.title ? `${handoff.title}.md` : "from-mdm.md");
+    if (handoff.id) {
+      useMdmSource({ ...handoff, fileName: name, fileMtime: handoff.fileMtime || handoff.t });
+    } else {
+      clearWatchSource();
+      source.kind = "blob";
+      source.fileName = name;
+      source.watchText = String(handoff.text ?? "");
+    }
+    // 交接只用一次：去掉 ?handoff，刷新时才会走「恢复会话」而不是空页
+    history.replaceState(null, "", location.pathname);
     void (async () => {
-      // 优先读库里最新全文，刷新/勾选写回才准
-      if (source.kind === "mdm" && source.fileName) {
-        try {
-          const blob = await readAssetFromMdm(source.fileName);
-          if (blob) {
-            const disk = await blob.text();
-            if (disk.trim()) {
-              source.watchText = disk;
-              try {
-                const f = blob;
-                source.fileMtime = f.lastModified || source.fileMtime;
-              } catch (_) {}
-            }
-          }
-        } catch (_) {}
+      if (source.kind === "mdm" && !handoff.dirty) {
+        // 编辑器没有未保存内容时以库里全文为准（带 front matter，外部改动也是最新）
+        const full = await readMdmDocText().catch(() => null);
+        if (full?.trim()) source.watchText = full;
       }
-      await openText(source.watchText, source.fileName || (handoff.title ? `${handoff.title}.md` : "from-mdm.md"), {
-        keepSource: true,
-      });
+      await openText(source.watchText, name, { keepSource: true });
       if (source.kind === "mdm") startExternalWatch();
     })();
     return true;
   }
 
+  /** 冷启动时浏览器会收回文件权限，且必须用户点一下才能再要：给个按钮，不用重新找文件 */
+  function offerResume(sess, place) {
+    const btn = $("#mr-resume");
+    if (!btn) return;
+    btn.textContent = `继续读 ${sess.fileName || sess.name || "上次的文件"}`;
+    btn.hidden = false;
+    btn.onclick = () => void openFromHandle(sess.handle, place);
+  }
+
   async function restoreSession() {
-    if (isFreshLaunch || allowHandoff) {
-      if (isFreshLaunch) await clearSession();
+    if (isFreshLaunch) {
+      await clearSession();
       return false;
     }
     let sess = null;
@@ -1061,54 +1258,39 @@
       return false;
     }
     if (!sess || !sess.kind) return false;
-    mdmDirHandleTried = false;
-    mdmDirHandleCache = null;
+    const name = String(sess.fileName || sess.name || "document.md");
     try {
+      const granted = async (h) => !h?.queryPermission || (await h.queryPermission({ mode: "read" })) === "granted";
+      const root = sess.rootHandle && (await granted(sess.rootHandle)) ? dirRoot(sess.rootHandle) : null;
       if (sess.kind === "handle" && sess.handle) {
-        const ok = await ensureHandlePermission(sess.handle, "read");
-        if (!ok) {
-          toast("请重新打开文件以恢复阅读（需授权）");
+        const place = { root, docPath: root ? sess.docPath : "" };
+        if (!(await granted(sess.handle))) {
+          offerResume(sess, place);
           return false;
         }
-        await openFromHandle(sess.handle);
+        await openFromHandle(sess.handle, place);
         toast("已恢复并加载文件最新内容");
         return true;
       }
       if (sess.kind === "mdm" && (sess.mdmId || sess.fileName)) {
-        source.kind = "mdm";
-        source.handle = null;
-        source.mdmId = String(sess.mdmId || "");
-        source.fileName = String(sess.fileName || sess.name || "");
-        source.fileMtime = Number(sess.fileMtime) || 0;
-        source.watchText = String(sess.text || "");
-        // 刷新：尽量读盘最新
-        if (source.fileName) {
-          try {
-            const blob = await readAssetFromMdm(source.fileName);
-            if (blob) {
-              source.watchText = await blob.text();
-              source.fileMtime = blob.lastModified || Date.now();
-            }
-          } catch (_) {}
-        }
-        // live 键若更新则覆盖
-        tryApplyLiveFromStore();
+        useMdmSource({ id: sess.mdmId, mode: sess.mdmMode, fileName: name, fileMtime: sess.fileMtime, text: sess.text });
+        const full = await readMdmDocText().catch(() => null);
+        if (full?.trim()) source.watchText = full;
         if (!source.watchText.trim()) return false;
-        await openText(source.watchText, source.fileName || sess.name || "from-mdm.md", {
-          keepSource: true,
-        });
+        await openText(source.watchText, name, { keepSource: true });
         startExternalWatch();
         toast("已恢复并加载最新内容");
         return true;
       }
       if (sess.kind === "blob" && sess.text) {
+        clearWatchSource();
         source.kind = "blob";
-        source.handle = null;
-        source.mdmId = "";
-        source.fileName = String(sess.fileName || sess.name || "document.md");
+        source.fileName = name;
+        source.docPath = (root && sess.docPath) || name;
+        source.root = root;
         source.fileMtime = Number(sess.fileMtime) || 0;
         source.watchText = String(sess.text || "");
-        await openText(source.watchText, source.fileName, { keepSource: true });
+        await openText(source.watchText, name, { keepSource: true });
         toast("已恢复上次阅读内容");
         return true;
       }

@@ -3,9 +3,11 @@
 
   /**
    * MD 阅读预览核：markdown-it + KaTeX + Mermaid + 高亮 + 大纲 + 图表/代码/表格放大下载。
-   * 无本机桥依赖。
+   * 无本机桥依赖。图表主题、导出与格式规则在 ../lib/md-figure.js，路径规则在 ../lib/mdm-pure.js。
    */
   const VENDOR_BASE = new URL("../vendor/", document.baseURI).href;
+  const F = window.DevToolsMdFigure;
+  const MP = window.DevToolsMdmPure;
 
   function escapeHtml(s) {
     return String(s)
@@ -103,9 +105,10 @@
             }</code></pre>`;
           } catch (_) {}
         }
-        return `<pre class="hljs"><code>${escapeHtml(str)}</code></pre>`;
+        return `<pre class="hljs"><code${safe ? ` class="language-${safe}"` : ""}>${escapeHtml(str)}</code></pre>`;
       },
     });
+    F.allowSvgDataImages(md);
     try {
       if (typeof window.markdownItKatex === "function") md.use(window.markdownItKatex);
     } catch (_) {}
@@ -123,14 +126,16 @@
   }
 
   function renderMarkdown(md, text) {
-    const raw = md ? md.render(String(text || "")) : `<pre>${escapeHtml(text || "")}</pre>`;
-    return window.DOMPurify
-      ? window.DOMPurify.sanitize(raw, {
-          USE_PROFILES: { html: true },
-          ADD_TAGS: ["video", "audio", "source", "figure", "figcaption", "mark", "details", "summary"],
-          ADD_ATTR: ["controls", "playsinline", "poster", "style", "width", "height", "align", "target", "rel"],
-        })
-      : raw;
+    return F.sanitizeHtml(md ? md.render(String(text || "")) : `<pre>${escapeHtml(text || "")}</pre>`);
+  }
+
+  /** 外链一律新标签打开，别把阅读页顶掉 */
+  function openLinksOutside(root) {
+    root.querySelectorAll("a[href]").forEach((a) => {
+      if (!/^(https?:)?\/\//i.test(a.getAttribute("href") || "")) return;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+    });
   }
 
   function applyTaskLists(root) {
@@ -140,7 +145,7 @@
       let node = holder.firstChild;
       while (node && node.nodeType === 3 && !/\S/.test(node.nodeValue || "")) node = node.nextSibling;
       if (!node || node.nodeType !== 3) return;
-      const m = node.nodeValue.match(/^\[([ xX])\]\s+/);
+      const m = node.nodeValue.match(/^\[([ xX])\](?:\s+|$)/);
       if (!m) return;
       node.nodeValue = node.nodeValue.slice(m[0].length);
       const cb = document.createElement("input");
@@ -244,36 +249,34 @@
     setTimeout(() => URL.revokeObjectURL(url), 2000);
   }
 
-  function measureSvgSize(svg) {
-    try {
-      const vb = svg.viewBox?.baseVal;
-      if (vb?.width && vb?.height) return { w: vb.width, h: vb.height };
-    } catch (_) {}
-    const r = svg.getBoundingClientRect?.() || { width: 800, height: 600 };
-    return { w: r.width || 800, h: r.height || 600 };
-  }
-
-  function svgForExport(svg) {
-    const clone = svg.cloneNode(true);
-    if (!clone.getAttribute("xmlns")) clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
-    const { w, h } = measureSvgSize(svg);
-    clone.setAttribute("width", String(Math.round(w)));
-    clone.setAttribute("height", String(Math.round(h)));
-    const body = new XMLSerializer().serializeToString(clone);
-    return body.startsWith("<?xml") ? body : `<?xml version="1.0" encoding="UTF-8"?>${body}`;
+  /** 去掉表格里嵌着的「放大 / 下载」按钮，免得混进放大图与 CSV */
+  function plainTable(table) {
+    const clone = table.cloneNode(true);
+    clone.querySelectorAll("button, .mdm-img-toolbar, .mdm-code-toolbar").forEach((n) => n.remove());
+    return clone;
   }
 
   function tableToCsv(table) {
-    return [...table.querySelectorAll("tr")]
+    const plain = plainTable(table);
+    plain.querySelectorAll("br").forEach((n) => n.replaceWith("\n"));
+    plain.querySelectorAll(".katex-mathml").forEach((n) => n.remove());
+    return [...plain.querySelectorAll("tr")]
       .map((tr) =>
         [...tr.children]
-          .map((c) => `"${String(c.innerText || "").replace(/\r?\n/g, " ").replace(/"/g, '""')}"`)
+          .map((c) => `"${String(c.textContent || "").trim().replace(/\s*\r?\n\s*/g, " ").replace(/"/g, '""')}"`)
           .join(",")
       )
       .join("\n");
   }
 
-  function decorateTools(root, api) {
+  function decorateTools(root) {
+    F.inlineSvgFigures(root).forEach((svg) => {
+      const div = document.createElement("div");
+      div.className = "mdm-mermaid mdm-svg-figure";
+      svg.replaceWith(div);
+      div.appendChild(svg);
+    });
+
     root.querySelectorAll(".mdm-mermaid").forEach((div) => {
       if (div.querySelector(".mdm-mermaid-zoom")) return;
       const zoom = document.createElement("button");
@@ -305,7 +308,7 @@
     });
 
     root.querySelectorAll("img").forEach((img) => {
-      if (img.classList.contains("mdm-img-missing")) return;
+      if (img.classList.contains("mdm-img-missing") || !img.getAttribute("src")) return;
       if (img.closest(".mdm-img-wrap") || img.closest(".mdm-mermaid") || img.closest(".lb-host")) return;
       const parent = img.parentNode;
       if (!parent) return;
@@ -315,13 +318,14 @@
       wrap.appendChild(img);
       const bar = document.createElement("div");
       bar.className = "mdm-img-toolbar";
-      const b = document.createElement("button");
-      b.type = "button";
-      b.className = "ghost-btn mdm-img-btn";
-      b.dataset.act = "zoom";
-      b.textContent = "放大";
-      b.title = "放大查看";
-      bar.appendChild(b);
+      [["放大", "zoom"], ["下载", "dl"]].forEach(([label, act]) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "ghost-btn mdm-img-btn";
+        b.dataset.act = act;
+        b.textContent = label;
+        bar.appendChild(b);
+      });
       wrap.appendChild(bar);
     });
 
@@ -345,35 +349,93 @@
     });
   }
 
-  async function renderMermaid(root, toast) {
-    const codes = [...root.querySelectorAll("pre > code.language-mermaid, code.language-mermaid")];
+  /** 图表容器 → Mermaid 源码：切主题时按源码重画 */
+  const chartSource = new WeakMap();
+  let chartStage = null;
+  let chartSeq = 0;
+  let chartQueue = Promise.resolve();
+
+  /** 离屏量尺寸：不传容器的话 Mermaid 会把临时图挂到页尾，页面跟着跳 */
+  function ensureChartStage(width) {
+    if (!chartStage) {
+      chartStage = document.createElement("div");
+      chartStage.setAttribute("aria-hidden", "true");
+      chartStage.style.cssText = "position:absolute;left:-10000px;top:0;overflow:hidden;opacity:0;pointer-events:none;";
+      document.body.appendChild(chartStage);
+    }
+    chartStage.style.width = `${width > 40 ? width : 960}px`;
+    return chartStage;
+  }
+
+  /** 逐张排队：mermaid.initialize 是全局的，并发会串主题 */
+  function drawChart(source, scheme, width) {
+    const run = async () => {
+      const prep = F.prepareMermaid(source);
+      const stage = ensureChartStage(width);
+      window.mermaid.initialize(F.mermaidConfig(scheme));
+      try {
+        const { svg } = await window.mermaid.render(`mrm${(chartSeq += 1)}x${Date.now().toString(36)}`, prep.src, stage);
+        if (!svg || /Syntax error in text/i.test(svg)) throw new Error("图表语法有误");
+        return prep.restore(svg);
+      } finally {
+        stage.textContent = "";
+      }
+    };
+    const job = chartQueue.then(run);
+    chartQueue = job.catch(() => {});
+    return job;
+  }
+
+  async function renderMermaid(root, toast, isStale) {
+    const codes = [...root.querySelectorAll("pre > code.language-mermaid")];
     if (!codes.length) return;
-    const ok = await ensureMermaid();
-    if (!ok || !window.mermaid) {
+    if (!(await ensureMermaid()) || !window.mermaid) {
       toast?.("Mermaid 未加载，图表保留为源码");
       return;
     }
-    try {
-      window.mermaid.initialize({
-        startOnLoad: false,
-        securityLevel: "strict",
-        suppressErrorRendering: true,
-        theme: matchMedia("(prefers-color-scheme: light)").matches ? "default" : "dark",
-      });
-    } catch (_) {}
     for (const code of codes) {
-      const src = (code.textContent || "").trim();
-      const pre = code.closest("pre") || code.parentElement;
-      if (!src || !pre) continue;
+      const pre = code.closest("pre");
+      const source = (code.textContent || "").trim();
+      if (!source || !pre) continue;
+      const scheme = F.pageScheme();
       try {
-        const id = `mrm${Math.random().toString(36).slice(2, 9)}`;
-        const { svg } = await window.mermaid.render(id, src);
+        const svg = await drawChart(source, scheme, root.clientWidth);
+        if (isStale()) return;
         const div = document.createElement("div");
         div.className = "mdm-mermaid";
+        div.dataset.scheme = scheme;
         div.innerHTML = svg;
+        chartSource.set(div, source);
         pre.replaceWith(div);
       } catch (err) {
+        if (isStale()) return;
         pre.classList.add("mdm-mermaid-error");
+        const tip = document.createElement("p");
+        tip.className = "hint tight mdm-mermaid-err-tip";
+        tip.textContent = `图表没画出来：${F.mermaidErrorHint(err, source)}`;
+        pre.before(tip);
+        console.warn("[mdread] mermaid", err);
+      }
+    }
+    // 渲染途中切了主题：先画好的几张补一次
+    await recolorCharts(root);
+  }
+
+  /** 切主题后按新明暗重画已有图表 */
+  async function recolorCharts(root) {
+    for (const div of root.querySelectorAll(".mdm-mermaid")) {
+      const scheme = F.pageScheme();
+      const source = chartSource.get(div);
+      if (!source || div.dataset.scheme === scheme) continue;
+      try {
+        const svg = await drawChart(source, scheme, root.clientWidth);
+        const old = div.querySelector("svg");
+        if (!div.isConnected || !old || F.pageScheme() !== scheme) continue;
+        const box = document.createElement("div");
+        box.innerHTML = svg;
+        old.replaceWith(box.firstElementChild);
+        div.dataset.scheme = scheme;
+      } catch (err) {
         console.warn("[mdread] mermaid", err);
       }
     }
@@ -405,33 +467,10 @@
     };
   }
 
+  /** 截图底色：取元素自身底色，半透明时叠到主题底上，保证不透明 */
   function resolveCaptureBg(fromEl, mime) {
-    let fallback =
-      document.documentElement.dataset.themeScheme === "light" ? "#ffffff" : "#0d1117";
-    try {
-      const bg0 = getComputedStyle(document.documentElement).getPropertyValue("--bg-0").trim();
-      if (/^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(bg0)) fallback = bg0;
-    } catch (_) {}
-    let raw = "";
-    try {
-      raw = getComputedStyle(fromEl || document.body).backgroundColor || "";
-    } catch (_) {}
-    if (typeof window.DevToolsMdmPure?.normalizeCssColorForCapture === "function") {
-      raw = window.DevToolsMdmPure.normalizeCssColorForCapture(raw) || raw;
-    }
-    if (typeof window.DevToolsMdmPure?.captureBackgroundColor === "function") {
-      return window.DevToolsMdmPure.captureBackgroundColor(raw, mime, fallback);
-    }
-    if (!raw || raw === "transparent" || raw === "rgba(0, 0, 0, 0)") return fallback;
-    const m = raw.match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/i);
-    if (!m) return raw;
-    const a = m[4] === undefined ? 1 : Number(m[4]);
-    if (!(a > 0)) return fallback;
-    if (a >= 0.999) return `rgb(${Math.round(+m[1])}, ${Math.round(+m[2])}, ${Math.round(+m[3])})`;
-    const r = Math.round(+m[1] * a + 255 * (1 - a));
-    const g = Math.round(+m[2] * a + 255 * (1 - a));
-    const b = Math.round(+m[3] * a + 255 * (1 - a));
-    return `rgb(${r}, ${g}, ${b})`;
+    const raw = getComputedStyle(fromEl).backgroundColor || "";
+    return MP.captureBackgroundColor(MP.normalizeCssColorForCapture(raw), mime, F.pageBg());
   }
 
   /**
@@ -471,10 +510,7 @@
       if (!s || !d || s.tagName !== d.tagName) continue;
       try {
         const cs = getComputedStyle(s);
-        const norm = (v) =>
-          typeof window.DevToolsMdmPure?.normalizeCssColorForCapture === "function"
-            ? window.DevToolsMdmPure.normalizeCssColorForCapture(v)
-            : v;
+        const norm = MP.normalizeCssColorForCapture;
         for (const p of props) {
           let v = cs.getPropertyValue(p);
           if (p === "color" || p === "background-color" || p === "fill" || p === "stroke") v = norm(v);
@@ -496,112 +532,51 @@
     }
   }
 
+  /** 表格 / 代码是网页内容，没有「原格式」，才截成图片；图表与图片走原格式，不经过这里 */
   async function rasterizeDomAsImage(el, mime, scale = 2, bgFrom) {
     const ok = await ensureHtml2Canvas();
     if (!ok) throw new Error("截图库加载失败");
     if (!el) throw new Error("无可截取内容");
-    const dlg = el.closest?.("dialog") || document.querySelector("dialog[open]");
-    const bg = resolveCaptureBg(bgFrom || dlg || el, mime);
-    const isSvg = String(el.tagName || "").toLowerCase() === "svg";
-    let color = "#e6edf3";
-    let fontFamily = "sans-serif";
-    let fontSize = "16px";
-    let pad = isSvg ? "0" : "16px";
-    try {
-      const cs = getComputedStyle(el);
-      color = cs.color || color;
-      fontFamily = cs.fontFamily || fontFamily;
-      fontSize = cs.fontSize || fontSize;
-      if (!isSvg) pad = cs.padding || pad;
-    } catch (_) {}
-    let w = 0;
-    let h = 0;
-    if (isSvg) {
-      try {
-        const bb = el.getBBox?.();
-        if (bb?.width && bb?.height) {
-          w = bb.width;
-          h = bb.height;
-        }
-      } catch (_) {}
-      if (!w || !h) {
-        const sz = measureSvgSize(el);
-        w = sz.w;
-        h = sz.h;
-      }
-    } else {
-      try {
-        const r = el.getBoundingClientRect();
-        w = r.width;
-        h = r.height;
-      } catch (_) {}
-    }
-    w = Math.max(1, Math.round(w || 800));
-    h = Math.max(1, Math.round(h || 600));
+    const bg = resolveCaptureBg(bgFrom || el, mime);
+    const cs = getComputedStyle(el);
     const clone = el.cloneNode(true);
-    if (isSvg) {
-      clone.setAttribute("width", String(w));
-      clone.setAttribute("height", String(h));
-      clone.style.cssText =
-        "display:block;width:100%;height:100%;max-width:none;transform:none;margin:0;";
-    } else {
-      clone.style.cssText =
-        "position:static;transform:none;left:auto;top:auto;margin:0;max-width:none;display:block;";
-    }
-    if (el.isConnected) inlineComputedStylesForCapture(el, clone);
+    clone.style.cssText =
+      "position:static;transform:none;left:auto;top:auto;margin:0;max-width:none;display:block;";
+    inlineComputedStylesForCapture(el, clone);
     const holder = document.createElement("div");
     holder.style.cssText =
-      `position:fixed;left:-100000px;top:0;pointer-events:none;padding:${pad};background:${bg};` +
-      `color:${color};font-family:${fontFamily};font-size:${fontSize};` +
-      (isSvg ? `width:${w}px;height:${h}px;overflow:hidden;margin:0;` : "");
+      `position:fixed;left:-100000px;top:0;pointer-events:none;padding:16px;background:${bg};` +
+      `color:${cs.color};font-family:${cs.fontFamily};font-size:${cs.fontSize};`;
     holder.appendChild(clone);
     // lightbox 打开时 body inert：html2canvas 挂 body 会永久挂起
     const mount = nonInertMountHost();
     mount.appendChild(holder);
     const restoreIgnore = suspendCaptureIgnore(holder);
-    const h2cOpts = (foreignObjectRendering) => ({
-      backgroundColor: bg,
-      scale,
-      logging: false,
-      useCORS: true,
-      foreignObjectRendering,
-      ignoreElements: (node) => {
-        if (!node || node === holder) return false;
-        if (holder.contains(node)) return false;
-        if (typeof node.contains === "function" && node.contains(holder)) return false;
-        return true;
-      },
-    });
     try {
-      // SVG：FO 优先；表格/代码 HTML：FO 常丢边框背景却不抛错，只走非 FO
-      const foOrder = isSvg ? [true, false] : [false];
-      let canvas = null;
-      let lastErr = null;
-      for (const fo of foOrder) {
-        try {
-          canvas = await withExportTimeout(
-            window.html2canvas(holder, h2cOpts(fo)),
-            20000,
-            "截图超时，请重试"
-          );
-          if (canvas && canvas.width >= 2 && canvas.height >= 2) {
-            const empty =
-              typeof window.DevToolsMdmPure?.canvasLooksEmpty === "function" &&
-              window.DevToolsMdmPure.canvasLooksEmpty(canvas);
-            if (!empty) break;
-          }
-          canvas = null;
-          lastErr = new Error("截图像素为空");
-        } catch (err) {
-          lastErr = err;
-          canvas = null;
-        }
+      // 必须非 FO：foreignObject 路径会丢边框背景却不报错
+      const canvas = await withExportTimeout(
+        window.html2canvas(holder, {
+          backgroundColor: bg,
+          scale,
+          logging: false,
+          useCORS: true,
+          foreignObjectRendering: false,
+          ignoreElements: (node) => {
+            if (!node || node === holder) return false;
+            if (holder.contains(node)) return false;
+            // 样式表必须留下，否则克隆页里折行、公式排版全丢
+            if (/^(HEAD|STYLE|LINK)$/i.test(node.tagName)) return false;
+            if (typeof node.contains === "function" && node.contains(holder)) return false;
+            return true;
+          },
+        }),
+        20000,
+        "截图超时，请重试"
+      );
+      if (!canvas || canvas.width < 2 || canvas.height < 2 || MP.canvasLooksEmpty(canvas)) {
+        throw new Error("截图像素为空");
       }
-      if (!canvas || canvas.width < 2 || canvas.height < 2) {
-        throw lastErr || new Error("截图像素为空");
-      }
-      const quality = mime === "image/png" ? undefined : 0.92;
-      return await canvasToBlobOrThrow(canvas, mime, quality);
+      return await canvasToBlobOrThrow(canvas, mime, mime === "image/png" ? undefined : 0.92);
     } finally {
       restoreIgnore();
       holder.remove();
@@ -644,9 +619,9 @@
         `<div class="lb-stage" id="mdread-lb-stage">` +
         `<div id="mdread-lb-host" class="lb-host"></div></div>` +
         `<div class="lb-toolbar">` +
-        `<button type="button" class="ghost-btn" id="mdread-lb-out">－</button>` +
+        `<button type="button" class="ghost-btn" id="mdread-lb-out" aria-label="缩小">－</button>` +
         `<span class="mono" id="mdread-lb-pct">100%</span>` +
-        `<button type="button" class="ghost-btn" id="mdread-lb-in">＋</button>` +
+        `<button type="button" class="ghost-btn" id="mdread-lb-in" aria-label="放大">＋</button>` +
         `<button type="button" class="ghost-btn" id="mdread-lb-reset">还原</button>` +
         `<details class="lb-dl" id="mdread-lb-dl">` +
         `<summary class="ghost-btn" id="mdread-lb-dl-sum">下载</summary>` +
@@ -656,7 +631,7 @@
         `<button type="button" data-fmt="jpeg">JPEG 图片</button>` +
         `<button type="button" data-fmt="webp">WebP 图片</button>` +
         `</div></details>` +
-        `</div></div>`;
+        `</div><p class="lb-toast" id="mdread-lb-toast" role="status" hidden></p></div>`;
       document.body.appendChild(dlg);
     }
     const stage = dlg.querySelector("#mdread-lb-stage");
@@ -664,11 +639,29 @@
     const cap = dlg.querySelector("#mdread-lb-cap");
     const pct = dlg.querySelector("#mdread-lb-pct");
     const dlWrap = dlg.querySelector("#mdread-lb-dl");
+    const dlSum = dlg.querySelector("#mdread-lb-dl-sum");
     const dlSrcBtn = dlg.querySelector("#mdread-lb-dl-src");
-    const view = { scale: 1, x: 0, y: 0, dragging: false, lastX: 0, lastY: 0 };
+    const tipEl = dlg.querySelector("#mdread-lb-toast");
+    const view = { scale: 1, min: 0.2, x: 0, y: 0, dragging: false, lastX: 0, lastY: 0 };
+    /** @type {"svg"|"code"|"table"|"img"} */
     let mode = "svg";
     let payload = null;
     let exporting = false;
+    let tipTimer = 0;
+
+    /** 弹层在浏览器顶层，页面上的提示会被盖住：打开时提示画在弹层里 */
+    function say(msg) {
+      if (!dlg.open) return toast?.(msg);
+      window.clearTimeout(tipTimer);
+      tipEl.textContent = msg;
+      tipEl.hidden = false;
+      tipTimer = window.setTimeout(() => {
+        tipEl.hidden = true;
+      }, 3200);
+    }
+
+    /** 图表、图片只有一种格式，点「下载」直接落文件；表格 / 代码才展开菜单 */
+    const isDirect = () => mode === "svg" || mode === "img";
 
     const syncStageCursor = (overText) => {
       if (!stage) return;
@@ -689,7 +682,7 @@
       if (pct) pct.textContent = `${Math.round(view.scale * 100)}%`;
     };
 
-    const clampScale = (next) => Math.min(6, Math.max(0.25, next));
+    const clampScale = (next) => Math.min(8, Math.max(view.min, next));
 
     const zoomAt = (clientX, clientY, nextScale) => {
       const rect = stage.getBoundingClientRect();
@@ -709,46 +702,44 @@
       sync();
     };
 
+    /** 整张可见为准：大图缩到舞台内，小图表 / 小表格放大到看得清；位图不硬拉大 */
     const fit = () => {
-      view.scale = mode === "table" ? 0.95 : 1;
       view.x = 0;
       view.y = 0;
       view.dragging = false;
-      try {
-        if (mode === "code" && stage) {
-          stage.scrollTop = 0;
-          stage.scrollLeft = 0;
-        }
-      } catch (_) {}
+      if (mode === "code") {
+        view.scale = 1;
+        stage.scrollTop = 0;
+        stage.scrollLeft = 0;
+      } else {
+        const max = mode === "table" ? 1.6 : mode === "svg" || payload?.vector ? 2.5 : 1;
+        view.scale = F.fitScale(stage.clientWidth, stage.clientHeight, host.offsetWidth, host.offsetHeight, max);
+      }
+      view.min = Math.min(0.2, view.scale);
       sync();
       syncStageCursor(false);
     };
-    const close = () => {
+
+    function reset() {
       view.dragging = false;
-      try {
-        dlg.close();
-      } catch (_) {
-        dlg.removeAttribute("open");
-      }
       host.innerHTML = "";
       payload = null;
       if (dlWrap) dlWrap.open = false;
+      tipEl.hidden = true;
       syncStageCursor(false);
+    }
+    const close = () => {
+      if (dlg.open) dlg.close();
+      reset();
     };
+    // Esc 关闭只有这个事件；它是异步的，期间若已打开下一张，不能把新内容清掉
+    dlg.addEventListener("close", () => {
+      if (!dlg.open) reset();
+    });
 
-    function syncDlMenu() {
-      if (dlSrcBtn) {
-        dlSrcBtn.textContent =
-          mode === "svg"
-            ? "SVG"
-            : mode === "table"
-              ? "CSV"
-              : mode === "code"
-                ? "源码文件"
-                : mode === "img"
-                  ? "原图"
-                  : "源文件";
-      }
+    function syncDlMenu(ext) {
+      dlSum.textContent = isDirect() ? `下载 ${(ext || "原图").toUpperCase()}` : "下载";
+      if (dlSrcBtn) dlSrcBtn.textContent = mode === "table" ? "CSV" : "源码文件";
     }
 
     dlg.querySelector("#mdread-lb-close")?.addEventListener("click", close);
@@ -821,138 +812,49 @@
       if (mode === "svg" && isSvgTextTarget(stage, e.target)) return;
       if (mode === "code" || mode === "table") return;
       e.preventDefault();
-      if (view.scale > 1.05) fit();
+      if (view.x || view.y || view.scale > 1.05) fit();
       else zoomAt(e.clientX, e.clientY, clampScale(Math.max(view.scale * 1.8, 1.5)));
     });
 
     async function exportFmt(fmt) {
       if (!payload || exporting) return;
-      if (fmt === "src") {
-        if (mode === "svg" && payload.svg) {
-          downloadBlob(new Blob([payload.svg], { type: "image/svg+xml;charset=utf-8" }), "mermaid-chart.svg");
-          toast?.("已下载 mermaid-chart.svg");
-        } else if (mode === "code") {
-          downloadBlob(new Blob([payload.text || ""], { type: "text/plain;charset=utf-8" }), payload.name || "code.txt");
-          toast?.(`已下载 ${payload.name || "code.txt"}`);
-        } else if (mode === "table") {
-          downloadBlob(new Blob(["\ufeff" + (payload.csv || "")], { type: "text/csv;charset=utf-8" }), "table.csv");
-          toast?.("已下载 table.csv");
-        } else if (mode === "img" && payload.src) {
-          try {
-            const blob = await materializeImgSrcBlob(payload.src, host.querySelector("img"));
-            const name = payload.name || "image.png";
-            downloadBlob(blob, name);
-            toast?.(`已下载 ${name}`);
-          } catch (err) {
-            toast?.(`下载失败：${err?.message || err}`);
-          }
-        }
-        if (dlWrap) dlWrap.open = false;
-        return;
-      }
-      const mime = fmt === "jpeg" ? "image/jpeg" : fmt === "webp" ? "image/webp" : "image/png";
-      const ext = fmt === "jpeg" ? "jpg" : fmt;
-      const base =
-        mode === "code" ? "code" : mode === "table" ? "table" : mode === "img" ? "image" : "mermaid-chart";
-      const outName = `${base}.${ext}`;
-      // 直接 blob 下载：弹层内另开系统保存框易失败/取消后像「无法下载」
+      const data = payload;
       exporting = true;
-      const sum = dlg.querySelector("#mdread-lb-dl-sum");
-      if (sum) sum.textContent = "导出中…";
+      const label = dlSum.textContent;
       try {
-        toast?.("正在导出图片…");
-        let blob = null;
-        if (mode === "svg" && payload.svg) {
-          // 优先截 SVG 本体（对齐所见）；失败再离屏灌 markup
-          try {
-            const liveSvg = host.querySelector("svg");
-            if (liveSvg) blob = await rasterizeDomAsImage(liveSvg, mime, 2, dlg);
-          } catch (_) {
-            blob = null;
-          }
-          if (!blob) {
-            try {
-              if (host.querySelector("svg")) {
-                blob = await rasterizeDomAsImage(host, mime, 2, dlg);
-              }
-            } catch (_) {
-              blob = null;
-            }
-          }
-          if (!blob) {
-            const wrap = document.createElement("div");
-            wrap.innerHTML = String(payload.svg || "").replace(/^\s*<\?xml[^?]*\?>\s*/i, "");
-            document.body.appendChild(wrap);
-            wrap.style.cssText = "position:fixed;left:-100000px;top:0;";
-            try {
-              blob = await rasterizeDomAsImage(wrap, mime, 2, dlg || document.documentElement);
-            } finally {
-              wrap.remove();
-            }
-          }
-        } else if (mode === "img" && payload.src) {
-          const img = host.querySelector("img") || Object.assign(new Image(), { src: payload.src });
-          await new Promise((resolve, reject) => {
-            if (img.complete && img.naturalWidth) resolve();
-            else {
-              img.onload = () => resolve();
-              img.onerror = () => reject(new Error("图片加载失败"));
-            }
-          });
-          try {
-            const canvas = document.createElement("canvas");
-            canvas.width = img.naturalWidth || img.width || 1;
-            canvas.height = img.naturalHeight || img.height || 1;
-            const ctx = canvas.getContext("2d");
-            ctx.drawImage(img, 0, 0);
-            blob = await canvasToBlobOrThrow(canvas, mime, fmt === "jpeg" ? 0.92 : undefined);
-          } catch (_) {
-            blob = null;
-          }
-          if (!blob) blob = await materializeImgSrcBlob(payload.src, img);
+        if (mode === "svg") {
+          // 预览是 SVG 就下 SVG：与放大图同一份标记，自带主题底
+          downloadBlob(new Blob([data.svg], { type: "image/svg+xml;charset=utf-8" }), data.name);
+          say(`已下载 ${data.name}`);
+        } else if (mode === "img") {
+          say(`已下载 ${await downloadImage(data)}`);
+        } else if (fmt === "src") {
+          const name = mode === "table" ? "table.csv" : data.name;
+          const text = mode === "table" ? "\ufeff" + data.csv : data.text;
+          downloadBlob(new Blob([text], { type: `${mode === "table" ? "text/csv" : "text/plain"};charset=utf-8` }), name);
+          say(`已下载 ${name}`);
         } else {
-          blob = await rasterizeDomAsImage(host, mime, 2, dlg);
+          const outName = `${mode}.${fmt === "jpeg" ? "jpg" : fmt}`;
+          dlSum.textContent = "导出中…";
+          say("正在导出图片…");
+          const blob = await rasterizeDomAsImage(host, `image/${fmt}`, 2, dlg);
+          downloadBlob(blob, outName);
+          say(`已下载 ${outName}`);
         }
-        if (!blob) throw new Error("浏览器无法编码该格式");
-        downloadBlob(blob, outName);
-        toast?.(`已下载 ${outName}`);
         if (dlWrap) dlWrap.open = false;
       } catch (err) {
-        toast?.(`下载失败：${err?.message || err}`);
+        say(`下载失败：${err?.message || err}`);
       } finally {
         exporting = false;
-        if (sum) sum.textContent = "下载";
+        if (dlSum.textContent === "导出中…") dlSum.textContent = label;
       }
     }
 
-    /** blob: / data: / http(s) / 已加载 img → 落文件用 Blob */
-    async function materializeImgSrcBlob(src, imgEl) {
-      const s = String(src || "").trim();
-      if (/^(blob:|data:)/i.test(s)) {
-        const res = await fetch(s);
-        if (!res.ok) throw new Error(`读取失败 HTTP ${res.status}`);
-        return await res.blob();
-      }
-      if (s) {
-        try {
-          const res = await fetch(s);
-          if (res.ok) return await res.blob();
-        } catch (_) {}
-      }
-      const img = imgEl || host.querySelector("img");
-      if (img && img.naturalWidth) {
-        const canvas = document.createElement("canvas");
-        canvas.width = img.naturalWidth;
-        canvas.height = img.naturalHeight;
-        const ctx = canvas.getContext("2d");
-        if (!ctx) throw new Error("无法创建画布");
-        ctx.drawImage(img, 0, 0);
-        const b = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
-        if (b) return b;
-      }
-      throw new Error("无法读取当前图片（blob / data / assets）");
-    }
-
+    dlSum?.addEventListener("click", (e) => {
+      if (!isDirect()) return;
+      e.preventDefault();
+      void exportFmt("src");
+    });
     dlWrap?.querySelector(".lb-dl-menu")?.addEventListener("click", (e) => {
       const b = e.target.closest?.("button[data-fmt]");
       if (!b) return;
@@ -966,8 +868,10 @@
       view.dragging = false;
       host.innerHTML = "";
       host.className = `lb-host is-${kind}`;
-      if (kind === "svg") host.innerHTML = data.html || data.svg || "";
-      else if (kind === "code") {
+      if (kind === "svg") {
+        data.svg = F.svgForExport(data.figure.querySelector("svg"));
+        host.innerHTML = MP.stripXmlDeclaration(data.svg);
+      } else if (kind === "code") {
         const pre = document.createElement("pre");
         const code = document.createElement("code");
         if (data.html) code.innerHTML = data.html;
@@ -980,39 +884,89 @@
         host.appendChild(data.node);
       } else if (kind === "img") {
         const img = document.createElement("img");
-        img.src = data.src || "";
         img.alt = data.alt || "";
         img.draggable = false;
+        img.addEventListener("load", () => {
+          img.style.background = F.plateForImage(img);
+          if (payload === data) fit();
+        });
+        img.src = data.src;
         host.appendChild(img);
+        // 按钮上写明会下到什么格式
+        data.file = F.fetchImageBlob(data.src);
+        data.file
+          .then(async (blob) => {
+            data.ext = await F.imageExtOfBlob(blob);
+            data.vector = data.ext === "svg";
+            if (payload !== data) return;
+            syncDlMenu(data.ext);
+            if (data.vector) fit();
+          })
+          .catch(() => {});
       }
       if (cap) cap.textContent = caption || "";
-      syncDlMenu();
+      syncDlMenu(kind === "svg" ? "svg" : "");
       syncStageCursor(false);
       if (dlWrap) dlWrap.open = false;
-      try {
-        dlg.showModal();
-      } catch (_) {
-        dlg.setAttribute("open", "");
-      }
-      requestAnimationFrame(fit);
+      if (!dlg.open) dlg.showModal();
+      fit();
     }
 
-    return { open, close };
+    /** 弹层开着时换了主题：图表按新主题重取，图片重配底色 */
+    function refresh() {
+      if (!dlg.open || !payload) return;
+      if (mode === "svg" && payload.figure.isConnected) {
+        payload.svg = F.svgForExport(payload.figure.querySelector("svg"));
+        host.innerHTML = MP.stripXmlDeclaration(payload.svg);
+      } else if (mode === "img") {
+        const img = host.querySelector("img");
+        img.style.background = F.plateForImage(img);
+      }
+    }
+
+    return { open, close, refresh };
+  }
+
+  /** 下载图片原文件：原字节 + 真实扩展名；外站不许读取时改为新标签打开 */
+  async function downloadImage({ src, name, file }) {
+    try {
+      const blob = await (file || F.fetchImageBlob(src));
+      const out = F.imageFileName(name, await F.imageExtOfBlob(blob));
+      downloadBlob(blob, out);
+      return out;
+    } catch (err) {
+      if (err?.code !== "CORS") throw err;
+      window.open(src, "_blank", "noopener");
+      throw new Error("外站图片不允许网页直接保存，已在新标签打开，请右键另存");
+    }
+  }
+
+  /** 图片来源与文件名；缺失或空地址返回 null */
+  function imageInfo(img) {
+    const src = img?.currentSrc || img?.src || "";
+    if (!src || src === window.location.href || img.classList.contains("mdm-img-missing")) return null;
+    const path = img.getAttribute("data-mdread-asset") || (/^https?:/i.test(src) ? new URL(src).pathname : "");
+    const name = MP.baseOfPath(MP.decodeRef(path)) || img.getAttribute("alt") || "image";
+    return { src, name, alt: img.getAttribute("alt") || "" };
   }
 
   function openImgLightbox(lb, img, toast) {
-    if (!img || img.classList.contains("mdm-img-missing")) return;
-    const src = img.currentSrc || img.src || "";
-    if (!src || src === window.location.href) {
-      toast?.("图片无法放大预览");
-      return;
-    }
-    const rel = img.getAttribute("data-mdread-asset") || "";
-    const name = (rel.split("/").pop() || img.getAttribute("alt") || "image").replace(/[^\w\u4e00-\u9fff.-]+/g, "_") || "image";
-    lb.open(
-      "img",
-      { src, alt: img.getAttribute("alt") || "", name },
-      "图片 · 滚轮缩放 · 拖动平移 · 可下载原图/图片"
+    const info = imageInfo(img);
+    if (!info) return toast?.("图片无法放大预览");
+    lb.open("img", info, "图片 · 滚轮缩放 · 拖动平移 · 下载为原文件");
+  }
+
+  /** 目录链接 → 标题：先按 id，再按 GitHub 写法（小写、去标点、空格变 -）比对 */
+  function findHeading(root, hash) {
+    const want = MP.decodeRef(hash).trim();
+    if (!want) return null;
+    const norm = (t) => String(t || "").trim().toLowerCase().replace(/[^\p{L}\p{N}\s_-]/gu, "").replace(/\s+/g, "-");
+    const heads = [...root.querySelectorAll("h1,h2,h3,h4,h5,h6")];
+    return (
+      root.querySelector(`#${CSS.escape(want)}`) ||
+      heads.find((h) => (h.textContent || "").trim() === want) ||
+      heads.find((h) => norm(h.textContent) === norm(want)) ||
+      null
     );
   }
 
@@ -1021,56 +975,48 @@
     root.addEventListener("click", (e) => {
       const cb = e.target.closest?.("input.mdm-task-cb");
       if (cb && root.contains(cb)) {
-        e.preventDefault();
         e.stopPropagation();
-        const all = [...root.querySelectorAll("input.mdm-task-cb")];
-        const n = all.indexOf(cb);
-        if (n < 0) return;
-        const want = !cb.checked;
-        cb.checked = want; // 先立刻反馈；写盘失败再回滚
-        cb.setAttribute("aria-checked", want ? "true" : "false");
-        const li = cb.closest("li.mdm-task");
-        if (li) li.classList.toggle("is-checked", want);
-        if (!onTaskToggle) return;
+        const n = [...root.querySelectorAll("input.mdm-task-cb")].indexOf(cb);
+        // click 派发时浏览器已经翻转过 checked：直接用新值，别再取反，也别 preventDefault（会被还原）
+        const want = cb.checked;
+        const paint = (on) => {
+          cb.checked = on;
+          cb.setAttribute("aria-checked", on ? "true" : "false");
+          cb.closest("li.mdm-task")?.classList.toggle("is-checked", on);
+        };
+        paint(want);
+        if (n < 0 || !onTaskToggle) return;
         void Promise.resolve(onTaskToggle(n, want)).then((ok) => {
-          if (ok === false) {
-            cb.checked = !want;
-            cb.setAttribute("aria-checked", !want ? "true" : "false");
-            if (li) li.classList.toggle("is-checked", !want);
-          }
+          if (ok === false) paint(!want);
         });
         return;
       }
       const imgBtn = e.target.closest?.(".mdm-img-btn");
       if (imgBtn && root.contains(imgBtn)) {
         e.preventDefault();
-        const wrap = imgBtn.closest(".mdm-img-wrap");
-        const img = wrap?.querySelector("img");
-        if (img) openImgLightbox(lb, img, toast);
-        return;
-      }
-      const zoomM = e.target.closest?.(".mdm-mermaid-zoom");
-      if (zoomM && root.contains(zoomM)) {
-        e.preventDefault();
-        const div = zoomM.closest(".mdm-mermaid");
-        const svg = div?.querySelector("svg");
-        if (!svg) return toast?.("图表尚未渲染");
-        const markup = svgForExport(svg);
-        lb.open(
-          "svg",
-          { svg: markup, html: markup },
-          "图表 · 滚轮缩放 · 空白处拖动 · 可划词 · 可下载 SVG/图片"
+        const img = imgBtn.closest(".mdm-img-wrap")?.querySelector("img");
+        if (imgBtn.dataset.act === "zoom") return openImgLightbox(lb, img, toast);
+        const info = imageInfo(img);
+        if (!info) return toast?.("图片无法下载");
+        downloadImage(info).then(
+          (name) => toast?.(`已下载 ${name}`),
+          (err) => toast?.(err?.message || String(err))
         );
         return;
       }
-      const dlM = e.target.closest?.(".mdm-mermaid-dl");
-      if (dlM && root.contains(dlM)) {
+      const chartBtn = e.target.closest?.(".mdm-mermaid-zoom, .mdm-mermaid-dl");
+      if (chartBtn && root.contains(chartBtn)) {
         e.preventDefault();
-        const div = dlM.closest(".mdm-mermaid");
-        const svg = div?.querySelector("svg");
+        const figure = chartBtn.closest(".mdm-mermaid");
+        const svg = figure?.querySelector("svg");
         if (!svg) return toast?.("图表尚未渲染");
-        downloadBlob(new Blob([svgForExport(svg)], { type: "image/svg+xml;charset=utf-8" }), "mermaid-chart.svg");
-        toast?.("已下载 mermaid-chart.svg");
+        const name = figure.classList.contains("mdm-svg-figure") ? "image.svg" : "mermaid-chart.svg";
+        if (chartBtn.classList.contains("mdm-mermaid-zoom")) {
+          lb.open("svg", { figure, name }, "图表 · 滚轮缩放 · 空白处拖动 · 可划词 · 下载为 SVG");
+          return;
+        }
+        downloadBlob(new Blob([F.svgForExport(svg)], { type: "image/svg+xml;charset=utf-8" }), name);
+        toast?.(`已下载 ${name}`);
         return;
       }
       const codeBtn = e.target.closest?.(".mdm-code-btn");
@@ -1079,6 +1025,7 @@
         const pre = codeBtn.closest("pre");
         const code = pre?.querySelector("code");
         const text = (code || pre)?.innerText || "";
+        const name = `code.${F.codeExt(code?.className)}`;
         const act = codeBtn.dataset.act;
         if (act === "copy") {
           navigator.clipboard?.writeText(text).then(
@@ -1088,17 +1035,14 @@
           return;
         }
         if (act === "dl") {
-          const cls = code?.className || "";
-          const m = cls.match(/language-([a-z0-9_+-]+)/i);
-          const ext = (m?.[1] || "txt").replace(/javascript/i, "js").replace(/typescript/i, "ts");
-          downloadBlob(new Blob([text], { type: "text/plain;charset=utf-8" }), `code.${ext}`);
-          toast?.(`已下载 code.${ext}`);
+          downloadBlob(new Blob([text], { type: "text/plain;charset=utf-8" }), name);
+          toast?.(`已下载 ${name}`);
           return;
         }
         if (act === "zoom") {
           lb.open(
             "code",
-            { text, html: code?.innerHTML || "", className: code?.className || "", name: "code.txt" },
+            { text, html: code?.innerHTML || "", className: code?.className || "", name },
             "代码 · 滚轮缩放 · 拖动平移（文字上 Shift+拖）· 可下载源码/图片"
           );
         }
@@ -1117,20 +1061,25 @@
           return;
         }
         if (act === "html") {
-          const html = `<!doctype html><meta charset="utf-8"><style>table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:.35rem}</style>${table.outerHTML}`;
+          const html = `<!doctype html><meta charset="utf-8"><style>table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:.35rem}</style>${plainTable(table).outerHTML}`;
           downloadBlob(new Blob([html], { type: "text/html;charset=utf-8" }), "table.html");
           toast?.("已下载 table.html");
           return;
         }
         if (act === "zoom") {
-          const clone = table.cloneNode(true);
           lb.open(
             "table",
-            { node: clone, csv: tableToCsv(table) },
+            { node: plainTable(table), csv: tableToCsv(table) },
             "表格 · 滚轮缩放 · 空白处拖动（单元格上 Shift+拖）· 可下载 CSV/图片"
           );
         }
+        return;
       }
+      const anchor = e.target.closest?.('a[href^="#"]');
+      const target = anchor && findHeading(root, anchor.getAttribute("href").slice(1));
+      if (!target) return;
+      e.preventDefault();
+      target.scrollIntoView({ behavior: "smooth", block: "start" });
     });
     root.addEventListener("dblclick", (e) => {
       const img = e.target.closest?.("img");
@@ -1141,79 +1090,44 @@
     });
   }
 
-  function isRelativeRef(v) {
-    return Boolean(v) && !/^(https?:|data:|blob:|#|mailto:|tel:|\/\/)/i.test(v);
-  }
-
-  /** 规范化相对资源路径；拒绝穿越。与 mdm-pure.sanitizeRelPath 对齐。 */
-  function sanitizeRelPath(ref) {
-    let s = String(ref || "").trim().replace(/\\/g, "/");
-    if (!s) return null;
-    s = s.replace(/[?#].*$/, "");
-    if (!s || !isRelativeRef(s)) return null;
-    if (/^[a-zA-Z]:/.test(s)) return null;
-    s = s.replace(/^\.\//, "").replace(/^\/+/, "");
-    const parts = s.split("/").filter((p) => p && p !== ".");
-    if (!parts.length) return null;
-    if (parts.some((p) => p === ".." || p.includes("\0"))) return null;
-    return parts.join("/");
-  }
-
   /**
-   * 把预览里相对路径媒体换成 blob URL（与 MDM resolvePreviewAssets 同契约）。
+   * 把相对路径媒体换成 blob URL。
    * @param {HTMLElement} root
-   * @param {(rel: string) => Promise<Blob|null|undefined>} resolveAsset
-   * @param {Map<string, string>} urlCache
+   * @param {(ref: string) => Promise<{ path: string, blob: Blob }|null>} resolveAsset
+   * @param {Map<string, string>} urlCache 库内路径 → blob URL；随下次渲染统一回收，途中不淘汰（放大/下载还要用）
+   * @returns {Promise<string[]>} 找不到的图片引用
    */
   async function resolvePreviewAssets(root, resolveAsset, urlCache) {
-    if (!root || typeof resolveAsset !== "function") return;
-    const nodes = [...root.querySelectorAll("img, video, audio, source, a[href]")];
-    for (const el of nodes) {
-      const attr = el.tagName === "A" ? "href" : "src";
-      const v = el.getAttribute(attr) || "";
-      if (!isRelativeRef(v)) continue;
-      const rel = sanitizeRelPath(v);
-      if (!rel) continue;
-      if (urlCache.has(rel)) {
-        el.setAttribute(attr, urlCache.get(rel));
-        el.setAttribute("data-mdread-asset", rel);
-        continue;
-      }
-      try {
-        const blob = await resolveAsset(rel);
-        if (!blob) throw new Error("missing");
-        const url = URL.createObjectURL(blob);
-        urlCache.set(rel, url);
-        if (urlCache.size > 80) {
-          const first = urlCache.keys().next().value;
-          try {
-            URL.revokeObjectURL(urlCache.get(first));
-          } catch (_) {}
-          urlCache.delete(first);
+    const missing = new Set();
+    await Promise.all(
+      [...root.querySelectorAll("[data-md-ref]")].map(async (el) => {
+        const ref = el.getAttribute("data-md-ref");
+        const isLink = el.tagName === "A";
+        const hit = resolveAsset ? await resolveAsset(ref).catch(() => null) : null;
+        if (hit) {
+          if (!urlCache.has(hit.path)) urlCache.set(hit.path, URL.createObjectURL(hit.blob));
+          el.setAttribute(isLink ? "href" : "src", urlCache.get(hit.path));
+          el.setAttribute("data-mdread-asset", hit.path);
+          el.classList.remove("mdm-img-missing");
+          if (isLink) {
+            el.setAttribute("download", MP.baseOfPath(hit.path));
+            el.setAttribute("target", "_blank");
+            el.setAttribute("rel", "noopener noreferrer");
+          }
+          return;
         }
-        el.setAttribute(attr, url);
-        el.setAttribute("data-mdread-asset", rel);
-        if (el.tagName === "A") {
-          el.setAttribute("download", rel.split("/").pop() || "");
-          el.setAttribute("target", "_blank");
-          el.setAttribute("rel", "noopener noreferrer");
-        }
-      } catch (_) {
-        if (el.tagName === "IMG") {
-          el.classList.add("mdm-img-missing");
-          if (!el.alt) el.alt = `图片缺失：${rel}`;
-        }
-      }
-    }
+        if (isLink) return;
+        missing.add(MP.decodeRef(ref));
+        if (el.tagName !== "IMG") return;
+        el.classList.add("mdm-img-missing");
+        if (!el.alt) el.alt = `图片缺失：${MP.decodeRef(ref)}`;
+      })
+    );
+    return [...missing];
   }
 
   function revokeAssetUrls(urlCache) {
-    if (!urlCache) return;
-    for (const url of urlCache.values()) {
-      try {
-        URL.revokeObjectURL(url);
-      } catch (_) {}
-    }
+    for (const url of urlCache.values()) URL.revokeObjectURL(url);
     urlCache.clear();
   }
 
@@ -1222,7 +1136,8 @@
    *   preview: HTMLElement,
    *   outline?: HTMLElement|null,
    *   toast?: (s:string)=>void,
-   *   resolveAsset?: (rel: string) => Promise<Blob|null|undefined>,
+   *   resolveAsset?: (ref: string) => Promise<{ path: string, blob: Blob }|null>,
+   *   onMissing?: (refs: string[]) => void,
    *   onTaskToggle?: (index:number, wantChecked:boolean) => boolean|Promise<boolean|void>
    * }} opts
    */
@@ -1230,12 +1145,11 @@
     const preview = opts.preview;
     const outline = opts.outline || null;
     const toast = opts.toast || (() => {});
-    let resolveAsset = typeof opts.resolveAsset === "function" ? opts.resolveAsset : null;
-    let onTaskToggle = typeof opts.onTaskToggle === "function" ? opts.onTaskToggle : null;
-    let md = null;
     const assetUrlCache = new Map();
+    let md = null;
+    let renderSeq = 0;
     const lb = createLightbox(toast);
-    bindPreviewClicks(preview, lb, toast, { onTaskToggle: (...a) => onTaskToggle?.(...a) });
+    bindPreviewClicks(preview, lb, toast, { onTaskToggle: opts.onTaskToggle });
 
     outline?.addEventListener("click", (e) => {
       const btn = e.target.closest?.("[data-id]");
@@ -1244,32 +1158,46 @@
       target?.scrollIntoView({ behavior: "smooth", block: "start" });
     });
 
+    /** 重新解析相对图片（换了图片文件夹后用，不必整篇重渲） */
+    async function loadAssets() {
+      const missing = await resolvePreviewAssets(preview, opts.resolveAsset, assetUrlCache);
+      decorateTools(preview);
+      opts.onMissing?.(missing);
+    }
+
     return {
       async ready() {
         await ensureVendors();
         md = createMd();
       },
-      setResolveAsset(fn) {
-        resolveAsset = typeof fn === "function" ? fn : null;
-      },
-      setOnTaskToggle(fn) {
-        onTaskToggle = typeof fn === "function" ? fn : null;
-      },
       async render(text) {
+        const seq = (renderSeq += 1);
+        const isStale = () => seq !== renderSeq;
         await ensureVendors();
+        if (isStale()) return;
         if (!md) md = createMd();
         revokeAssetUrls(assetUrlCache);
-        preview.innerHTML = renderMarkdown(md, text);
+        preview.replaceChildren(F.parkRelativeAssets(renderMarkdown(md, text), MP.isRelativeRef));
         applyTaskLists(preview);
         applyHeadingAnchors(preview);
-        await renderMermaid(preview, toast);
-        if (resolveAsset) {
-          await resolvePreviewAssets(preview, resolveAsset, assetUrlCache);
-        }
-        decorateTools(preview);
+        openLinksOutside(preview);
+        F.noteUnsupportedCharts(preview);
         buildOutline(preview, outline);
+        decorateTools(preview);
+        await loadAssets();
+        if (isStale()) return;
+        await renderMermaid(preview, toast, isStale);
+        if (!isStale()) decorateTools(preview);
+      },
+      loadAssets,
+      /** 主题变了：图表按新明暗重画，开着的放大层一起换 */
+      async refreshTheme() {
+        lb.refresh();
+        await recolorCharts(preview);
+        lb.refresh();
       },
       clear() {
+        renderSeq += 1;
         revokeAssetUrls(assetUrlCache);
         preview.innerHTML = "";
         if (outline) outline.innerHTML = "";
@@ -1278,13 +1206,5 @@
     };
   }
 
-  window.DevToolsMdReadPreview = {
-    createPreview,
-    ensureVendors,
-    escapeHtml,
-    slugify,
-    isRelativeRef,
-    sanitizeRelPath,
-    resolvePreviewAssets,
-  };
+  window.DevToolsMdReadPreview = { createPreview, ensureVendors, escapeHtml, slugify, resolvePreviewAssets };
 })();

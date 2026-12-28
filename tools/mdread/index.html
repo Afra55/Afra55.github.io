@@ -13,11 +13,27 @@
   <link rel="apple-touch-icon" href="../icons/icon-180.png" />
   <link rel="icon" href="../icons/icon-192.png" />
   <title>MD 阅读</title>
-  <link rel="stylesheet" href="./app.css?v=31" />
+  <script>
+    // 首屏先套上次的配色（跟随系统时按系统明暗选），避免深色主题先闪一下白
+    try {
+      var paint = JSON.parse(localStorage.getItem("devtools-mdread-paint-v1") || "null");
+      if (paint) {
+        var auto = localStorage.getItem("devtools-mdread-mode-v1") === "auto";
+        var pick = paint[auto ? (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light") : paint.now];
+        var root = document.documentElement;
+        root.dataset.readTheme = pick.id;
+        root.dataset.themeScheme = pick.scheme;
+        root.style.colorScheme = pick.scheme;
+        for (var k in pick.vars) root.style.setProperty(k, pick.vars[k]);
+      }
+    } catch (_) {}
+  </script>
+  <link rel="stylesheet" href="./app.css?v=32" />
 </head>
 <body>
   <!-- 隐藏选文件：空态点击 / 程序化打开用；无顶部按钮 -->
   <input id="mr-file" type="file" accept=".md,.markdown,.txt,text/markdown,text/plain" hidden />
+  <input id="mr-dir" type="file" webkitdirectory hidden />
 
   <p class="error" id="mr-error" hidden></p>
 
@@ -32,6 +48,12 @@
     <main class="stage" id="mr-stage">
       <div class="doc-meta">
         <h1 class="doc-title" id="mr-title"></h1>
+        <button type="button" class="ghost-btn doc-theme-btn" id="mr-doc-theme-btn">配色</button>
+      </div>
+      <div class="asset-banner" id="mr-assets" role="status" hidden>
+        <span id="mr-assets-text"></span>
+        <button type="button" class="ghost-btn" id="mr-assets-pick">选择所在文件夹</button>
+        <button type="button" class="ghost-btn" id="mr-assets-close" aria-label="关闭提示">×</button>
       </div>
       <article class="markdown-body preview" id="mr-preview"></article>
     </main>
@@ -43,6 +65,11 @@
       <p class="empty-lead">先选护眼配色，再打开 Markdown</p>
 
       <div class="empty-theme is-hero" id="mr-theme" role="radiogroup" aria-label="阅读配色">
+        <div class="theme-mode" role="radiogroup" aria-label="明暗模式">
+          <button type="button" data-theme-mode="light" role="radio" aria-checked="false">浅色</button>
+          <button type="button" data-theme-mode="dark" role="radio" aria-checked="false">深色</button>
+          <button type="button" data-theme-mode="auto" role="radio" aria-checked="false">跟随系统</button>
+        </div>
         <p class="empty-theme-label">常用配色</p>
         <div class="empty-theme-row">
           <button type="button" class="empty-theme-chip" data-read-theme="paper" role="radio" aria-checked="false">
@@ -89,6 +116,7 @@
       <div class="empty-actions">
         <button type="button" class="empty-cta" id="mr-open-btn">打开文件</button>
         <button type="button" class="ghost-btn empty-secondary" id="mr-paste-btn">粘贴文本</button>
+        <button type="button" class="ghost-btn empty-secondary" id="mr-resume" hidden></button>
       </div>
     </div>
   </div>
@@ -100,7 +128,12 @@
         <h2 id="mr-theme-modal-title">阅读配色</h2>
         <button type="button" class="theme-modal-close" data-theme-modal-close aria-label="关闭">×</button>
       </header>
-      <p class="theme-modal-lead hint tight">点预置可连续对比，不会自动关闭；点外侧或右上角 × 再关。也可自定义底色与字色。</p>
+      <div class="theme-mode" role="radiogroup" aria-label="明暗模式">
+        <button type="button" data-theme-mode="light" role="radio" aria-checked="false">浅色</button>
+        <button type="button" data-theme-mode="dark" role="radio" aria-checked="false">深色</button>
+        <button type="button" data-theme-mode="auto" role="radio" aria-checked="false">跟随系统</button>
+      </div>
+      <p class="theme-modal-lead hint tight">浅色、深色各记一套配色。点预置可连续对比，不会自动关闭；点外侧或右上角 × 再关。</p>
       <div class="theme-modal-grid" id="mr-theme-modal-grid" role="listbox" aria-label="预置配色"></div>
       <div class="theme-modal-custom">
         <p class="theme-modal-custom-label">自定义</p>
@@ -114,20 +147,23 @@
             <input type="color" id="mr-custom-ink" value="#292524" />
           </label>
           <label class="theme-modal-field theme-modal-scheme">
-            <span>模式</span>
+            <span>代码 / 图表</span>
             <select id="mr-custom-scheme">
+              <option value="auto">按背景自动</option>
               <option value="light">浅色</option>
               <option value="dark">深色</option>
             </select>
           </label>
           <button type="button" class="theme-modal-apply" id="mr-custom-apply">应用自定义</button>
         </div>
+        <p class="hint tight theme-modal-warn" id="mr-custom-warn" hidden>背景和文字颜色太接近，正文会看不清。</p>
       </div>
     </div>
   </div>
 
-  <script src="../lib/mdm-pure.js?v=31" defer></script>
-  <script src="./preview.js?v=31" defer></script>
-  <script src="./app.js?v=31" defer></script>
+  <script src="../lib/mdm-pure.js?v=32" defer></script>
+  <script src="../lib/md-figure.js?v=32" defer></script>
+  <script src="./preview.js?v=32" defer></script>
+  <script src="./app.js?v=32" defer></script>
 </body>
 </html>
