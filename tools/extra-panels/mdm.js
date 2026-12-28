@@ -1582,33 +1582,6 @@
       return viaExec();
     }
 
-    /** 代码语言 → 下载扩展名 */
-    function codeBlockExt(pre) {
-      const cls = pre?.querySelector?.("code")?.className || "";
-      const m = String(cls).match(/language-([a-z0-9_+-]+)/i);
-      const lang = (m?.[1] || "").toLowerCase();
-      const map = {
-        javascript: "js",
-        typescript: "ts",
-        python: "py",
-        markdown: "md",
-        shell: "sh",
-        bash: "sh",
-        zsh: "sh",
-        plaintext: "txt",
-        text: "txt",
-        csharp: "cs",
-        "c++": "cpp",
-        rust: "rs",
-        golang: "go",
-        ruby: "rb",
-        kotlin: "kt",
-        yaml: "yml",
-      };
-      if (!lang || lang === "mermaid") return "txt";
-      return map[lang] || lang.replace(/[^a-z0-9]+/g, "") || "txt";
-    }
-
     function codeBlockPlainText(pre) {
       const code = pre?.querySelector?.("code");
       return String((code || pre)?.innerText || "");
@@ -1659,7 +1632,7 @@
               toast("代码为空");
               return;
             }
-            const ext = codeBlockExt(pre);
+            const ext = F.codeExt(pre.querySelector("code")?.className);
             downloadBlob(new Blob([text], { type: "text/plain;charset=utf-8" }), `code.${ext}`);
             toast(`已下载 code.${ext}`);
           })
@@ -9793,7 +9766,7 @@
         }
         beginPreview("code");
         exportCodeText = text;
-        exportCodeExt = codeBlockExt(pre);
+        exportCodeExt = F.codeExt(pre.querySelector("code")?.className);
         const codeEl = codeHost.querySelector("code") || codeHost;
         // 保留预览高亮：克隆源 code 的 HTML；无则纯文本；确保带 hljs 以吃主题色
         const srcCode = pre.querySelector("code");

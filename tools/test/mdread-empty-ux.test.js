@@ -53,7 +53,7 @@ t("样式覆盖拖放区与空态氛围", () => {
 t("空态可打开 / 粘贴", () => {
   assert.ok(js.includes("bindPick(emptyZone)"));
   assert.ok(js.includes("pasteMarkdownText"));
-  assert.ok(js.includes('openText(text, "clipboard.md")'));
+  assert.ok(js.includes('openText(text, "clipboard.md"'));
 });
 
 t("SW 壳缓存已升版", () => {

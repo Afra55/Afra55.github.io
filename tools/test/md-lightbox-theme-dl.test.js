@@ -1,7 +1,7 @@
 "use strict";
 
 /**
- * 图表灯箱：舞台/面板须铺不透明主题色；离屏 FO 空画布不得当成功下载。
+ * 灯箱：弹层、舞台、图表、表格、图片都须铺不透明主题色；空画布不得当成功下载。
  */
 const assert = require("assert");
 const fs = require("fs");
@@ -80,6 +80,24 @@ t("CSS：MDM/mdread 灯箱与舞台铺不透明 --bg-0，勿用半透明 panel",
   assert.ok(!/color-mix\(in srgb, var\(--ink\) 4%, transparent\)/.test(rdStage));
 });
 
+t("CSS：图表 / 表格 / 图片 / 代码舞台自身也不透明，遮罩不透出正文", () => {
+  const rule = (css, sel) => {
+    const a = css.indexOf(`${sel} {`);
+    assert.ok(a >= 0, `缺少 ${sel}`);
+    return css.slice(a, css.indexOf("}", a));
+  };
+  for (const [css, sels] of [
+    [mdmCss, [".mdm-lightbox::backdrop", ".mdm-lightbox-img", ".mdm-lightbox-svghost svg", ".mdm-lightbox-tablehost", ".mdm-lightbox-tablehost th", ".mdm-lightbox-stage.is-code-mode"]],
+    [mdreadCss, [".mdread-lightbox::backdrop", ".lb-host.is-img img", ".lb-host.is-svg svg", ".lb-host.is-table", ".lb-host.is-table th", ".lb-stage:has(.lb-host.is-code)"]],
+  ]) {
+    for (const sel of sels) {
+      const bg = (rule(css, sel).match(/background:\s*([^;]+);/) || [])[1] || "";
+      assert.ok(bg.includes("--bg-0"), `${sel} 须用主题底`);
+      assert.ok(!/transparent|rgba\(|--panel/.test(bg), `${sel} 不得透明：${bg}`);
+    }
+  }
+});
+
 t("MDM：runHtml2Canvas 空画布当失败，保留 ignore / 非 FO 表格路径", () => {
   const fn = mdm.slice(mdm.indexOf("async function runHtml2Canvas"), mdm.indexOf("function inlineComputedStylesForCapture"));
   assert.ok(fn.includes("canvasLooksEmpty"));
@@ -91,15 +109,15 @@ t("MDM：runHtml2Canvas 空画布当失败，保留 ignore / 非 FO 表格路径
     mdm.indexOf("async function captureLightboxVisual"),
     mdm.indexOf("async function rasterizeSvgMarkupHtml2Canvas")
   );
-  assert.ok(/svg\s*\?\s*\[\s*true\s*,\s*false\s*\]\s*:\s*\[\s*false\s*\]/.test(cap));
+  assert.ok(cap.includes("foreignObjectRendering: false"));
 });
 
-t("mdread：空画布不 break，继续 FO/非 FO 回退；下载仍挂 dialog", () => {
+t("mdread：空画布当失败；下载仍挂 dialog", () => {
   const rast = mdread.slice(mdread.indexOf("async function rasterizeDomAsImage"), mdread.indexOf("function isSvgTextTarget"));
   assert.ok(rast.includes("canvasLooksEmpty"));
   assert.ok(mdread.includes("normalizeCssColorForCapture"));
   assert.ok(rast.includes("截图像素为空"));
-  assert.ok(/isSvg\s*\?\s*\[\s*true\s*,\s*false\s*\]\s*:\s*\[\s*false\s*\]/.test(rast));
+  assert.ok(rast.includes("foreignObjectRendering: false"));
   assert.ok(mdread.includes("function downloadBlob"));
   assert.ok(mdread.includes("nonInertMountHost"));
   assert.ok(!/\bshowSaveFilePicker\b/.test(mdread));
@@ -108,7 +126,6 @@ t("mdread：空画布不 break，继续 FO/非 FO 回退；下载仍挂 dialog",
 t("下载链：dialog 非 inert 挂载 + SVG 同步下载仍在", () => {
   assert.ok(mdm.includes("function downloadBlob"));
   const exp = mdm.slice(mdm.indexOf("async function exportLightbox"), mdm.indexOf('els.preview.addEventListener("click"'));
-  assert.ok(exp.includes('fmt === "svg"'));
   assert.ok(exp.includes("image/svg+xml"));
   assert.ok(exp.includes("downloadBlob(blob, name)"));
   assert.ok(!/\bshowSaveFilePicker\b/.test(mdm));

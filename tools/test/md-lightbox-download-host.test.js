@@ -33,14 +33,11 @@ t("pure：downloadAnchorHost 优先 dialog[open]", () => {
   assert.strictEqual(pure.downloadAnchorHost(doc), dlg);
 });
 
-t("pure：stripXmlDeclaration / guessImageDownloadName", () => {
+t("pure：stripXmlDeclaration", () => {
   assert.strictEqual(
     pure.stripXmlDeclaration('<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"/>'),
     '<svg xmlns="http://www.w3.org/2000/svg"/>'
   );
-  assert.strictEqual(pure.guessImageDownloadName("blob:https://x/y", "a.png"), "a.png");
-  assert.strictEqual(pure.guessImageDownloadName("data:image/jpeg;base64,xx"), "image.jpg");
-  assert.strictEqual(pure.guessImageDownloadName("assets/foo/bar.webp"), "bar.webp");
 });
 
 t("MDM：downloadBlob 挂 nonInertMountHost，非 body 硬编码，无 FilePicker", () => {
@@ -54,14 +51,12 @@ t("MDM：downloadBlob 挂 nonInertMountHost，非 body 硬编码，无 FilePicke
   assert.ok(!fn.includes("pickSaveHandleForImage"));
 });
 
-t("MDM：lightbox 原图 + materialize blob/data/assets", () => {
-  assert.ok(mdm.includes('data-fmt="src"'));
-  assert.ok(mdm.includes("function materializeLightboxImageBlob"));
-  assert.ok(mdm.includes('readAssetBlob(exportAssetRel)'));
-  assert.ok(mdm.includes("/^(blob:|data:)/i"));
-  assert.ok(mdm.includes("assetRel"));
-  const sync = mdm.slice(mdm.indexOf("function syncDownloadUi"), mdm.indexOf("async function materializeLightboxImageBlob"));
-  assert.ok(sync.includes("dlSrcBtn.hidden = !isImg") || sync.includes("dlSrcBtn) dlSrcBtn.hidden = !isImg"));
+t("MDM：图片原文件优先读库，其次按地址取；外站不可读时新标签打开", () => {
+  const fn = mdm.slice(mdm.indexOf("async function readImageFile"), mdm.indexOf("async function downloadPreviewImage"));
+  assert.ok(fn.includes("readAssetBlob(path)"));
+  assert.ok(fn.includes("F.fetchImageBlob(src)"));
+  assert.ok(fn.includes("imageExtOfBlob"));
+  assert.ok(fn.includes('"CORS"') && fn.includes("window.open(info.src"));
 });
 
 t("MDM：html2canvas 前去掉 XML 声明", () => {
@@ -72,12 +67,12 @@ t("MDM：html2canvas 前去掉 XML 声明", () => {
   assert.ok(fn.includes("stripXmlDeclaration") || fn.includes("<?xml"));
 });
 
-t("mdread：downloadBlob 挂 dialog[open] + materializeImgSrcBlob", () => {
+t("mdread：downloadBlob 挂 dialog[open]；图片下原文件", () => {
   assert.ok(mdread.includes("function nonInertMountHost"));
-  const fn = mdread.slice(mdread.indexOf("function downloadBlob"), mdread.indexOf("function measureSvgSize"));
+  const fn = mdread.slice(mdread.indexOf("function downloadBlob"), mdread.indexOf("function plainTable"));
   assert.ok(fn.includes("nonInertMountHost"));
-  assert.ok(mdread.includes("function materializeImgSrcBlob"));
-  assert.ok(mdread.includes("/^(blob:|data:)/i"));
+  const img = mdread.slice(mdread.indexOf("async function downloadImage"), mdread.indexOf("function imageInfo"));
+  assert.ok(img.includes("F.fetchImageBlob(src)") && img.includes("imageExtOfBlob") && img.includes('"CORS"'));
 });
 
 console.log(`md-lightbox-download-host.test.js: ${n} passed`);

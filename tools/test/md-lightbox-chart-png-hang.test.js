@@ -1,7 +1,7 @@
 "use strict";
 
 /**
- * 图表放大后导出 PNG：html2canvas 勿挂 inert body（否则「导出中」永久卡住）。
+ * 截图类导出（表格 / 代码，以及文档导出里的图表）：html2canvas 勿挂 inert body（否则「导出中」永久卡住）。
  */
 const assert = require("assert");
 const fs = require("fs");
@@ -64,13 +64,12 @@ t("MDM：rasterizeLightboxDom 走 captureLightboxVisual", () => {
   ));
 });
 
-t("MDM：图表 PNG 失败有回退且 finally 复位导出中", () => {
+t("MDM：导出失败 finally 复位「导出中」；文档导出的图表栅格化有回退", () => {
   const exp = mdm.slice(mdm.indexOf("async function exportLightbox"), mdm.indexOf("els.preview.addEventListener(\"click\""));
-  assert.ok(exp.includes("rasterizeSvgMarkupHtml2Canvas"));
-  assert.ok(exp.includes("rasterizeSvgMarkup("));
-  assert.ok(exp.includes("图表无法导出为图片") || exp.includes("lastErr"));
   assert.ok(exp.includes("lightboxExporting = false"));
   assert.ok(exp.includes("setLightboxExportUi(false)"));
+  const doc = mdm.slice(mdm.indexOf("async function svgMarkupToPngBase64"), mdm.indexOf("function findMermaidFences"));
+  assert.ok(doc.includes("rasterizeSvgMarkup(") && doc.includes("rasterizeSvgMarkupHtml2Canvas("));
 });
 
 t("mdread：rasterizeDomAsImage 挂 dialog + 超时", () => {

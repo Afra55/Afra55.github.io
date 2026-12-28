@@ -397,11 +397,6 @@
     );
   }
 
-  /** 收集正文里引用的本地资源相对路径（图片 / 普通链接 / src·href，去重） */
-  function collectRefs(text) {
-    return [...new Set(collectRawRefs(text).map((r) => sanitizeRelPath(decodeRef(r))).filter(Boolean))];
-  }
-
   /** 逐个改写链接目标：fn(raw) 返回新路径（未编码）或 null 表示不动 */
   function rewriteRefs(text, fn) {
     const src = String(text || "");
@@ -862,57 +857,6 @@
     return String(markup || "").replace(/^\s*<\?xml[^?]*\?>\s*/i, "");
   }
 
-  /**
-   * 从图片 src / 资源路径猜下载文件名（保留扩展名）。
-   * @param {string} src
-   * @param {string} [fallback="image.png"]
-   */
-  function guessImageDownloadName(src, fallback = "image.png") {
-    const fb = String(fallback || "image.png") || "image.png";
-    const s = String(src || "").trim();
-    if (!s) return fb;
-    if (/^data:/i.test(s)) {
-      const m = s.match(/^data:image\/([a-z0-9.+-]+);/i);
-      const sub = (m?.[1] || "png").toLowerCase().replace("+xml", "").replace("jpeg", "jpg");
-      const ext = sub === "svg" ? "svg" : sub === "jpg" ? "jpg" : sub === "webp" ? "webp" : sub === "gif" ? "gif" : "png";
-      return `image.${ext}`;
-    }
-    try {
-      const path = s.split(/[?#]/)[0] || "";
-      const base = path.split("/").pop() || "";
-      if (base && /\.[a-z0-9]{1,8}$/i.test(base)) {
-        return base.replace(/[^\w\u4e00-\u9fff.-]+/g, "_") || fb;
-      }
-    } catch (_) {}
-    return fb;
-  }
-
-  /**
-   * Mermaid/SVG 导出尺寸：优先 viewBox / 绝对宽高，勿被 width=100% 的屏上缩略尺寸压扁。
-   * @param {{viewBoxW?:number,viewBoxH?:number,attrW?:string,attrH?:string,baseW?:number,baseH?:number,rectW?:number,rectH?:number}} input
-   */
-  function measureSvgExportSize(input) {
-    const o = input || {};
-    let w = Number(o.viewBoxW) || 0;
-    let h = Number(o.viewBoxH) || 0;
-    const attrW = String(o.attrW || "");
-    const attrH = String(o.attrH || "");
-    const pct = /%/.test(attrW) || /%/.test(attrH);
-    if ((!w || !h) && !pct) {
-      w = Number(o.baseW) || 0;
-      h = Number(o.baseH) || 0;
-    }
-    if (!w || !h) {
-      w = Number(o.rectW) || 0;
-      h = Number(o.rectH) || 0;
-    }
-    if (!w || !h || !Number.isFinite(w) || !Number.isFinite(h)) {
-      w = 800;
-      h = 600;
-    }
-    return { w: Math.max(1, w), h: Math.max(1, h) };
-  }
-
   const api = {
     slugify,
     normalizeImportFolderTagName,
@@ -941,7 +885,6 @@
     collectRawRefs,
     rewriteRefs,
     matchDocRef,
-    collectRefs,
     parseTableAt,
     buildTable,
     replaceDocRefs,
@@ -956,8 +899,6 @@
     normalizeCssColorForCapture,
     suspendHtml2CanvasIgnore,
     stripXmlDeclaration,
-    guessImageDownloadName,
-    measureSvgExportSize,
     decodeTextSmart,
     normalizeMdText,
     setMarkdownTask,

@@ -40,10 +40,10 @@ t("isRelativeRef", () => {
   assert.strictEqual(P.isRelativeRef(""), false);
 });
 
-t("collectRefs", () => {
+t("collectRawRefs 基本：图片 / 媒体 / 附件，跳过外链与 data", () => {
   const text =
     '![a](assets/a.png) <video src="assets/v.mp4"></video> [f](files/x.zip) ![](https://e.com/z.png) ![d](data:image/png;base64,xx)';
-  assert.deepStrictEqual(P.collectRefs(text).sort(), ["assets/a.png", "assets/v.mp4", "files/x.zip"]);
+  assert.deepStrictEqual(P.collectRawRefs(text).sort(), ["assets/a.png", "assets/v.mp4", "files/x.zip"]);
 });
 
 t("front-matter CRLF + 引号", () => {
@@ -52,8 +52,8 @@ t("front-matter CRLF + 引号", () => {
   assert.deepStrictEqual(r.tags, ["x", "y"]);
 });
 
-t("collectRefs HTML src/href", () => {
-  assert.deepStrictEqual(P.collectRefs('<img src="a/b.png"><a href="c/d.pdf">x</a>').sort(), [
+t("collectRawRefs HTML src/href", () => {
+  assert.deepStrictEqual(P.collectRawRefs('<img src="a/b.png"><a href="c/d.pdf">x</a>').sort(), [
     "a/b.png",
     "c/d.pdf",
   ]);
@@ -79,6 +79,80 @@ t("表格解析与生成", () => {
   assert.strictEqual(P.buildTable(r.grid), "| A | B |\n| --- | --- |\n| 1 | 2 |");
   assert.strictEqual(P.parseTableAt(lines, 0).start, 1);
   assert.strictEqual(P.parseTableAt(["foo", "bar", "baz"], 1), null);
+});
+
+t("resolveRefCandidates：先按文档目录，再按库根；中文 / 空格解码；不越出库", () => {
+  const f = P.resolveRefCandidates;
+  assert.deepStrictEqual(f("子/a.md", "img/s.png"), ["子/img/s.png", "img/s.png"]);
+  assert.deepStrictEqual(f("子/a.md", "../assets/ok.png"), ["assets/ok.png"]);
+  assert.strictEqual(f("a.md", "assets/%E5%9B%BE%20a.png")[0], "assets/图 a.png");
+  assert.strictEqual(f("a.md", "<assets/a b.png>")[0], "assets/a b.png");
+  assert.strictEqual(f("a.md", "100%.png")[0], "100%.png");
+  assert.deepStrictEqual(f("子/a.md", "/assets/x.png"), ["assets/x.png"]);
+  for (const bad of ["../x.png", "https://x/a.png", "file:///c/x.png", "C:/x.png", "#a", ""]) assert.deepStrictEqual(f("a.md", bad), [], bad);
+});
+
+t("collectRawRefs：尖括号、引用式、内层图片、HTML；跳过代码与脚注", () => {
+  const text = [
+    '![2](<assets/a b.png> "题")',
+    "[![内](in.png)](out.md#节)",
+    "![r][ref]",
+    "",
+    "[ref]: assets/ref.png",
+    "[^1]: 脚注 说明",
+    "",
+    "```",
+    "![x](code.png)",
+    "```",
+    "`![y](inline.png)` <img src='q/w.png'> ![p](a(1).png) [外](https://x/y.png)",
+  ].join("\n");
+  assert.deepStrictEqual(P.collectRawRefs(text), ["assets/a b.png", "in.png", "out.md#节", "assets/ref.png", "q/w.png", "a(1).png"]);
+});
+
+t("rewriteRefs / relativeRef / encodeRefPath", () => {
+  const r = P.rewriteRefs('![a](x.png) `![a](x.png)` <img src="x.png">', (raw) => (raw === "x.png" ? "assets/x-2.png" : null));
+  assert.strictEqual(r.count, 2);
+  assert.strictEqual(r.text, '![a](assets/x-2.png) `![a](x.png)` <img src="assets/x-2.png">');
+  assert.strictEqual(P.relativeRef("子/x.md", "assets/a.png"), "../assets/a.png");
+  assert.strictEqual(P.relativeRef("a/b/c.md", "a/d/e.md"), "../d/e.md");
+  assert.strictEqual(P.relativeRef("x.md", "assets/a.png"), "assets/a.png");
+  assert.strictEqual(P.encodeRefPath("图 (1).png"), "图%20%281%29.png");
+  assert.strictEqual(P.decodeRef(P.encodeRefPath("50%25 (a).png")), "50%25 (a).png");
+});
+
+t("matchDocRef：路径优先，同名才兜底，有歧义不乱认", () => {
+  assert.strictEqual(P.matchDocRef("根.md", "子/a.md", ["a.md", "子/a.md"]), "子/a.md");
+  assert.strictEqual(P.matchDocRef("根.md", "旧夹/a.md", ["x/a.md"]), "x/a.md");
+  assert.strictEqual(P.matchDocRef("根.md", "旧夹/a.md", ["x/a.md", "y/a.md"]), null);
+  assert.strictEqual(P.matchDocRef("根.md", "https://x/a.md", ["a.md"]), null);
+});
+
+t("改名只改指向那一篇的引用", () => {
+  const r = P.replaceDocRefs("[a](子/旧.md) [b](%E5%AD%90/%E6%97%A7.md#t) [c](别的/旧.md)", "子/旧.md", "子/新.md", "根.md", ["子/旧.md", "别的/旧.md"]);
+  assert.strictEqual(r.count, 2);
+  assert.ok(r.text.includes("(子/新.md)") && r.text.includes("/新.md#t)") && r.text.includes("(别的/旧.md)"));
+  assert.strictEqual(P.replaceDocRefs("[a](旧.md)", "子/旧.md", "子/新.md", "子/x.md", ["子/旧.md"]).text, "[a](新.md)");
+});
+
+t("导入：assets/ 里的 md 不当文档，但图片要跟着走", () => {
+  assert.strictEqual(P.shouldSkipImportRelPath("夹/assets/x.md"), true);
+  assert.strictEqual(P.shouldSkipImportAsset("夹/assets/x.png"), false);
+  assert.strictEqual(P.shouldSkipImportAsset("夹/.trash/x.png"), true);
+});
+
+t("decodeTextSmart：UTF-8 / BOM / GBK", () => {
+  assert.strictEqual(P.decodeTextSmart(Buffer.from("你好")), "你好");
+  assert.strictEqual(P.decodeTextSmart(Buffer.from("\ufeff你好")), "你好");
+  assert.strictEqual(P.decodeTextSmart(new Uint8Array([0xc4, 0xe3, 0xba, 0xc3])), "你好");
+});
+
+t("mdm.js：打开文件夹自动收录；空白稿与未写盘条目不参与改名识别", () => {
+  const src = require("fs").readFileSync(path.join(__dirname, "..", "extra-panels", "mdm.js"), "utf8");
+  const init = src.slice(src.indexOf("async function initAfterStorage"), src.indexOf("function CMresize"));
+  assert.ok(/isFirst[\s\S]*syncFolderIndex[\s\S]*openInitialDoc\(\)/.test(init), "先收录再决定打开哪篇");
+  const rec = src.slice(src.indexOf("async function reconcileRenames"), src.indexOf("async function syncFolderIndex"));
+  assert.ok(rec.includes("!it.unsaved"));
+  assert.ok(src.includes("newDoc({ auto: true })"));
 });
 
 t("改名后更新引用", () => {
@@ -169,11 +243,6 @@ t("validateImportMarkdown 正常 / 拒二进制 / 空文件", () => {
 
   const dirtyTitle = P.validateImportMarkdown("---\ntitle: a/b:c\n---\nx", { fileName: "z.md" });
   assert.ok(!/[\\/:*?]/.test(dirtyTitle.title));
-});
-
-t("collectRefs 跳过穿越路径", () => {
-  const refs = P.collectRefs('![a](assets/a.png) ![bad](../x.png) <img src="ok/b.png">');
-  assert.deepStrictEqual(refs.sort(), ["assets/a.png", "ok/b.png"]);
 });
 
 t("mdm.js 导入走 validateImportMarkdown", () => {
@@ -274,9 +343,9 @@ t("mdm.js 重新扫描递归子目录；导入跳过系统目录", () => {
   assert.ok(/listLibraryMdRelPaths\(state\.dirHandle\)/.test(src));
   assert.ok(/shouldSkipImportRelPath/.test(src));
   assert.ok(/webkitdirectory/.test(require("fs").readFileSync(path.join(__dirname, "..", "panels", "mdm.html"), "utf8")));
-  const rescan = src.slice(src.indexOf("async function rescanFolder"), src.indexOf("async function buildLibraryZip"));
-  assert.ok(rescan.includes("listLibraryMdRelPaths"));
-  assert.ok(!/for await \(const \[name, handle\] of state\.dirHandle\.entries\(\)\)/.test(rescan));
+  const sync = src.slice(src.indexOf("async function syncFolderIndex"), src.indexOf("async function buildLibraryZip"));
+  assert.ok(sync.includes("listLibraryMdRelPaths"));
+  assert.ok(!/for await \(const \[name, handle\] of state\.dirHandle\.entries\(\)\)/.test(sync));
 });
 
 t("isMermaidSvgTextHit：文字节点不拖动画布", () => {
@@ -287,35 +356,6 @@ t("isMermaidSvgTextHit：文字节点不拖动画布", () => {
   assert.strictEqual(P.isMermaidSvgTextHit("path"), false);
   assert.strictEqual(P.isMermaidSvgTextHit("div", true), true);
   assert.strictEqual(P.isMermaidSvgTextHit("div", false), false);
-});
-
-t("measureSvgExportSize 优先 viewBox，不被 100% 屏宽压扁", () => {
-  assert.deepStrictEqual(
-    P.measureSvgExportSize({
-      viewBoxW: 1200,
-      viewBoxH: 800,
-      attrW: "100%",
-      attrH: "100%",
-      rectW: 320,
-      rectH: 200,
-    }),
-    { w: 1200, h: 800 }
-  );
-  assert.deepStrictEqual(
-    P.measureSvgExportSize({ attrW: "400", attrH: "300", baseW: 400, baseH: 300, rectW: 120, rectH: 90 }),
-    { w: 400, h: 300 }
-  );
-  assert.deepStrictEqual(
-    P.measureSvgExportSize({ attrW: "100%", attrH: "100%", rectW: 320, rectH: 200 }),
-    { w: 320, h: 200 }
-  );
-  assert.deepStrictEqual(P.measureSvgExportSize({}), { w: 800, h: 600 });
-});
-
-t("mdm.js 图表导出走 measureSvgExportSize", () => {
-  const src = require("fs").readFileSync(path.join(__dirname, "..", "extra-panels", "mdm.js"), "utf8");
-  assert.ok(src.includes("MP.measureSvgExportSize"));
-  assert.ok(src.includes("function measureSvgSize"));
 });
 
 console.log(`mdm.test: ${n} passed`);

@@ -25,7 +25,9 @@ t("mdread 深色 pre 背景对齐 0.3，禁止 0.28", () => {
 
 t("mdread 浅色 pre 背景对齐 MDM 0.06", () => {
   assert.ok(mdmCss.includes("rgba(0, 0, 0, 0.06)"));
-  assert.ok(/prefers-color-scheme:\s*light[\s\S]*?background:\s*rgba\(\s*0\s*,\s*0\s*,\s*0\s*,\s*0\.06\s*\)/.test(mdreadCss));
+  // 跟阅读主题（data-theme-scheme），不跟系统
+  assert.ok(/data-theme-scheme="light"\] \.preview pre[\s\S]*?background:\s*rgba\(\s*0\s*,\s*0\s*,\s*0\s*,\s*0\.06\s*\)/.test(mdreadCss));
+  assert.ok(!mdreadCss.includes("prefers-color-scheme"));
 });
 
 console.log(`mdread-code-bg.test.js: ${n} passed`);

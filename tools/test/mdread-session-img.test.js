@@ -27,8 +27,10 @@ t("会话：IndexedDB 持久化 handle/mdm/blob，fresh 清空", () => {
 });
 
 t("刷新读盘最新：handle getFile / mdm readAsset", () => {
-  assert.ok(app.includes("openFromHandle(sess.handle)"));
-  assert.ok(app.includes("readAssetFromMdm(source.fileName)"));
+  assert.ok(app.includes("openFromHandle(sess.handle, place)"));
+  assert.ok(app.includes("await readMdmDocText()"));
+  // 交接只用一次，去掉 ?handoff 后刷新才会走恢复会话
+  assert.ok(app.includes('history.replaceState(null, "", location.pathname)'));
   assert.ok(app.includes("pageshow"));
 });
 
