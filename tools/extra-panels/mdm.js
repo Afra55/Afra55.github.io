@@ -423,9 +423,7 @@
           const hljs = window.hljs;
           const L = String(lang || "").trim().toLowerCase();
           // mermaid 交给 renderMermaidBlocks：必须保留 language-mermaid 类
-          if (L === "mermaid") {
-            return `<pre class="mdm-mermaid-pre"><code class="language-mermaid">${escapeHtml(str)}</code></pre>`;
-          }
+          if (F.chartKindOfLang(L)) return F.chartPlaceholder(L, str);
           const safe = /^[a-z0-9_+-]+$/.test(L) ? L : "";
           if (safe && hljs?.getLanguage?.(safe)) {
             try {
@@ -445,7 +443,7 @@
         });
       } catch (_) {}
       try {
-        if (typeof window.markdownItKatex === "function") md.use(window.markdownItKatex);
+        if (typeof window.markdownItKatex === "function") md.use(window.markdownItKatex, { enableFencedBlocks: true });
       } catch (_) {}
       try {
         const ex = window.markdownItExtras || {};
@@ -1768,7 +1766,7 @@
       if (!els.preview) return;
       const src = getEditorText();
       // 含公式且 KaTeX 尚未加载：按需加载后重渲一次（避免开工具就下载 KaTeX）
-      if (!katexReady && !window.markdownItKatex && /\$[^$\n]+\$|\$\$[\s\S]*?\$\$/.test(src)) {
+      if (!katexReady && !window.markdownItKatex && /\$[^$\n]+\$|\$\$[\s\S]*?\$\$|(?:```|~~~)[ \t]*math\b/i.test(src)) {
         void ensureKatex().then((ok) => {
           if (ok) renderPreview();
         });
@@ -2421,7 +2419,7 @@
       clearMermaidStage();
     }
 
-    function markMermaidBlockError(pre, err, source) {
+    function markMermaidBlockError(pre, err, source, kind) {
       if (!pre) return;
       pre.classList.add("mdm-mermaid-error");
       // tip 插在 pre 前面，不要用 pre.querySelector（会找不到并叠多层）
@@ -2431,7 +2429,7 @@
         tip.className = "hint tight mdm-mermaid-err-tip";
         pre.insertAdjacentElement("beforebegin", tip);
       }
-      tip.textContent = `图表没画出来：${F.mermaidErrorHint(err, source)}`;
+      tip.textContent = `图表没画出来：${F.chartErrorHint(kind, err, source)}`;
     }
 
     function clearMermaidBlockError(pre) {
@@ -2478,12 +2476,13 @@
       });
     }
 
-    function mountMermaidFigure(pre, svgHtml, source, scheme) {
+    function mountMermaidFigure(pre, svgHtml, chart, scheme) {
       const div = document.createElement("div");
       div.className = "mdm-mermaid";
       div.dataset.scheme = scheme;
+      div.dataset.chart = chart.kind;
       div.innerHTML = svgHtml;
-      chartSource.set(div, source);
+      chartSource.set(div, chart);
       decorateMermaidDiv(div);
       pre.replaceWith(div);
       return div;
@@ -2491,29 +2490,28 @@
 
     async function renderMermaidBlocks() {
       if (!els.preview) return;
-      const codes = [...els.preview.querySelectorAll("pre > code.language-mermaid")];
-      if (!codes.length) {
+      const blocks = F.chartBlocks(els.preview);
+      if (!blocks.length) {
         scrubMermaidErrorArtifacts("");
         return;
       }
       const scheme = F.pageScheme();
       // 源码和明暗都没变就直接用缓存，避免每次编辑重渲所有图表
       const pending = [];
-      for (const code of codes) {
-        const source = (code.textContent || "").trim();
-        const cached = state.mermaidCache.get(`${scheme}::${source}`);
-        if (cached) mountMermaidFigure(code.parentElement, cached, source, scheme);
-        else if (source) pending.push({ pre: code.parentElement, source });
+      for (const { pre, ...chart } of blocks) {
+        const cached = state.mermaidCache.get(chartKey(chart, scheme));
+        if (cached) mountMermaidFigure(pre, cached, chart, scheme);
+        else pending.push({ pre, chart });
       }
-      for (const { pre, source } of pending) {
+      for (const { pre, chart } of pending) {
         if (!pre.isConnected) continue; // 已被下一次重渲换掉
         try {
-          const svg = await drawMermaid(source, scheme);
+          const svg = await drawMermaid(chart.source, scheme, chart);
           if (!pre.isConnected) continue;
           clearMermaidBlockError(pre);
-          mountMermaidFigure(pre, svg, source, scheme);
+          mountMermaidFigure(pre, svg, chart, scheme);
         } catch (err) {
-          if (pre.isConnected) markMermaidBlockError(pre, err, source);
+          if (pre.isConnected) markMermaidBlockError(pre, err, chart.source, chart.kind);
         }
       }
       // 画的途中切了主题：补一次
@@ -2522,13 +2520,20 @@
 
     let mermaidQueue = Promise.resolve();
     /** 逐张排队：mermaid.initialize 是全局的，预览与导出并发会串主题 */
-    function drawMermaid(source, scheme) {
+    const chartKey = ({ kind, lang, source }, scheme) => (kind === "mermaid" ? `${scheme}::${source}` : `${scheme}::${kind}/${lang}::${source}`);
+    function drawMermaid(source, scheme, chart = { kind: "mermaid", lang: "mermaid", source }) {
       const job = mermaidQueue.then(async () => {
-        const key = `${scheme}::${source}`;
+        const key = chartKey(chart, scheme);
         const cached = state.mermaidCache.get(key);
         if (cached) return cached;
+        if (!F.usesMermaid(chart.kind)) {
+          const out = await F.renderChart(chart.kind, source, scheme, els.preview?.clientWidth, chart.lang);
+          state.mermaidCache.set(key, out);
+          if (state.mermaidCache.size > 80) state.mermaidCache.delete(state.mermaidCache.keys().next().value);
+          return out;
+        }
         if (!(await ensureMermaidLib())) throw new Error("Mermaid 未加载，请检查网络后刷新");
-        const { src, restore } = F.prepareMermaid(source);
+        const { src, restore } = F.prepareMermaid(F.mermaidSource(chart.kind, source));
         const id = `mmd${Math.random().toString(36).slice(2, 9)}`;
         const stage = ensureMermaidStage();
         // suppressErrorRendering：禁止把「Syntax error… mermaid version」大图插到页面底部
@@ -2556,7 +2561,7 @@
         const source = chartSource.get(div);
         if (!source || div.dataset.scheme === scheme) continue;
         try {
-          const svg = await drawMermaid(source, scheme);
+          const svg = await drawMermaid(source.source, scheme, source);
           const old = div.querySelector("svg");
           if (!div.isConnected || !old || F.pageScheme() !== scheme) continue;
           const box = document.createElement("div");
@@ -3731,7 +3736,7 @@
     function applyHeadingAnchors(root) {
       const used = new Set();
       root.querySelectorAll("h1,h2,h3,h4,h5,h6").forEach((h) => {
-        const base = slugify(h.textContent || "", "h");
+        const base = F.safeHeadingId(slugify(h.textContent || "", "h"));
         let id = base;
         let i = 2;
         while (used.has(id)) id = `${base}-${i++}`;
@@ -6709,10 +6714,13 @@
       /** @type {{ index: number, end: number, body: string }[]} */
       const hits = [];
       // info 串允许空格：``` mermaid / ```mermaid title
-      const re = /(```|~~~)[ \t]*mermaid[^\n]*\r?\n([\s\S]*?)\r?\n[ \t]*\1/gi;
+      const re = /(?<=^|\n)[ \t]*(```|~~~)[ \t]*([\w-]+)[^\n]*\r?\n([\s\S]*?)\r?\n[ \t]*\1/gi;
       let m;
       while ((m = re.exec(src))) {
-        hits.push({ index: m.index, end: re.lastIndex, body: String(m[2] || "") });
+        const lang = m[2].toLowerCase();
+        const body = String(m[3] || "");
+        const kind = F.chartKind(lang, body);
+        if (kind) hits.push({ index: m.index, end: re.lastIndex, body, lang, kind });
       }
       return hits;
     }
@@ -6753,7 +6761,7 @@
               new Promise((_, rej) => setTimeout(() => rej(new Error(`${label}超时 ${ms / 1000}s`)), ms)),
             ]);
           // 导出固定浅色：深色图放进 Word / PDF / 白底网页会看不见
-          const svgRaw = await withTimeout(drawMermaid(code, "light"), 45000, `图表${n}渲染`);
+          const svgRaw = await withTimeout(drawMermaid(code, "light", { kind: hit.kind, lang: hit.lang, source: code }), 45000, `图表${n}渲染`);
           const alt = `图表${n}`;
           if (mode === "html") {
             // HTML 单文件：烤浅色 PNG，导出后再注入（避开 MD/DOMPurify 吃掉超长 data URL；
@@ -10087,7 +10095,7 @@
 
     let openImageLightbox = () => {};
     let refreshLightbox = () => {};
-    const figureFileName = (div) => (div.classList.contains("mdm-svg-figure") ? "image.svg" : "mermaid-chart.svg");
+    const figureFileName = (div) => (div.classList.contains("mdm-svg-figure") ? "image.svg" : F.chartFileName(div.dataset.chart));
 
     /** 预览图 → 来源与文件名；缺失或空地址返回 null */
     function previewImageInfo(img) {

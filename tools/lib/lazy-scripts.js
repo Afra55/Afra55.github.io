@@ -81,6 +81,12 @@
     mdext: { src: "./vendor/mdext/mdext.js", probe: () => typeof globalThis.markdownItExtras === "object" },
     mdmpure: { src: "./lib/mdm-pure.js", probe: () => typeof globalThis.DevToolsMdmPure === "object" },
     mdfigure: { src: "./lib/md-figure.js", probe: () => typeof globalThis.DevToolsMdFigure === "object" },
+    mdcharts: { src: "./lib/md-charts.js", probe: () => typeof globalThis.DevToolsMdCharts === "object" },
+    ...Object.fromEntries(
+      ["json5", "graphviz", "plantuml", "echarts", "vega", "chartjs", "zenuml", "wavedrom", "markmap", "d2", "flowchart", "nomnoml", "abc", "plotly", "bytefield", "svgbob"].map(
+        (n) => [`mdchart-${n}`, { src: `./vendor/mdcharts/${n}.js`, probe: () => Boolean(globalThis.DevToolsMdChartVendors?.[n]) }]
+      )
+    ),
     docquality: {
       src: "./lib/doc-quality-router.js",
       probe: () => typeof globalThis.DevToolsDocQualityRouter === "object",

@@ -611,10 +611,11 @@ async function browserChecks() {
     await page.click("#mdm-mode-edit");
     await page.evaluate(() => {
       document.querySelector("#mdm-editor .cm-content").focus();
-      document.execCommand("insertText", false, "\n\n```mermaid\nflowchart TD\n  X --> Y\n```\n");
+      document.execCommand("insertText", false, "\n\n```mermaid\nflowchart TD\n  X --> Y\n```\n\n```dot\ndigraph { a -> b }\n```\n");
     });
     await page.click("#mdm-mode-preview");
     await page.waitForSelector("#mdm-preview .mdm-mermaid[data-scheme] svg", { timeout: 60000 });
+    await page.waitForSelector('#mdm-preview .mdm-mermaid[data-chart="graphviz"] svg', { timeout: 60000 });
     for (const [preset, scheme] of [["paper", "light"], ["default", "dark"]]) {
       await page.evaluate((id) => window.DevToolsTheme.setPreset(id), preset);
       await page.waitForFunction(

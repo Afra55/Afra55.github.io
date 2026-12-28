@@ -663,6 +663,27 @@ body.theme-modal-open { overflow: hidden; }
 /* 窄屏没有大纲栏，配色入口挪到标题旁；宽屏在大纲底部 */
 .doc-theme-btn { display: none; flex: none; font-size: 0.82rem; }
 
+.folder-docs {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0 0 0.9rem;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+.folder-docs[hidden] { display: none; }
+.folder-docs span { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.folder-docs select {
+  flex: 0 1 22rem;
+  min-width: 0;
+  padding: 0.3rem 0.45rem;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--ink);
+  font: inherit;
+}
+
 .asset-banner {
   display: flex;
   flex-wrap: wrap;

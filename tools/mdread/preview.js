@@ -94,9 +94,7 @@
       highlight(str, lang) {
         const hljs = window.hljs;
         const L = String(lang || "").trim().toLowerCase();
-        if (L === "mermaid") {
-          return `<pre class="mdm-mermaid-pre"><code class="language-mermaid">${escapeHtml(str)}</code></pre>`;
-        }
+        if (F.chartKindOfLang(L)) return F.chartPlaceholder(L, str);
         const safe = /^[a-z0-9_+-]+$/.test(L) ? L : "";
         if (safe && hljs?.getLanguage?.(safe)) {
           try {
@@ -110,7 +108,7 @@
     });
     F.allowSvgDataImages(md);
     try {
-      if (typeof window.markdownItKatex === "function") md.use(window.markdownItKatex);
+      if (typeof window.markdownItKatex === "function") md.use(window.markdownItKatex, { enableFencedBlocks: true });
     } catch (_) {}
     try {
       const ex = window.markdownItExtras || {};
@@ -164,7 +162,7 @@
   function applyHeadingAnchors(root) {
     const used = new Set();
     root.querySelectorAll("h1,h2,h3,h4,h5,h6").forEach((h) => {
-      const base = slugify(h.textContent || "", "h");
+      const base = F.safeHeadingId(slugify(h.textContent || "", "h"));
       let id = base;
       let i = 2;
       while (used.has(id)) {
@@ -348,9 +346,10 @@
   }
 
   /** 逐张排队：mermaid.initialize 是全局的，并发会串主题 */
-  function drawChart(source, scheme, width) {
+  function drawChart({ source, kind, lang }, scheme, width) {
     const run = async () => {
-      const prep = F.prepareMermaid(source);
+      if (!F.usesMermaid(kind)) return F.renderChart(kind, source, scheme, width, lang);
+      const prep = F.prepareMermaid(F.mermaidSource(kind, source));
       const stage = ensureChartStage(width);
       window.mermaid.initialize(F.mermaidConfig(scheme));
       try {
@@ -367,32 +366,31 @@
   }
 
   async function renderMermaid(root, toast, isStale) {
-    const codes = [...root.querySelectorAll("pre > code.language-mermaid")];
-    if (!codes.length) return;
-    if (!(await ensureMermaid()) || !window.mermaid) {
-      toast?.("Mermaid 未加载，图表保留为源码");
-      return;
-    }
-    for (const code of codes) {
-      const pre = code.closest("pre");
-      const source = (code.textContent || "").trim();
-      if (!source || !pre) continue;
+    const blocks = F.chartBlocks(root);
+    if (!blocks.length) return;
+    const hasMermaid = !blocks.some((b) => F.usesMermaid(b.kind)) || ((await ensureMermaid()) && window.mermaid);
+    if (!hasMermaid) toast?.("Mermaid 未加载，图表保留为源码");
+    for (const block of blocks) {
+      const { pre, source, kind } = block;
+      if (!hasMermaid && F.usesMermaid(kind)) continue;
       const scheme = F.pageScheme();
       try {
-        const svg = await drawChart(source, scheme, root.clientWidth);
+        const svg = await drawChart(block, scheme, root.clientWidth);
         if (isStale()) return;
         const div = document.createElement("div");
         div.className = "mdm-mermaid";
         div.dataset.scheme = scheme;
+        div.dataset.chart = kind;
         div.innerHTML = svg;
-        chartSource.set(div, source);
+        chartSource.set(div, { source, kind, lang: block.lang });
         pre.replaceWith(div);
       } catch (err) {
         if (isStale()) return;
+        pre.classList.remove("mdm-mermaid-pre");
         pre.classList.add("mdm-mermaid-error");
         const tip = document.createElement("p");
         tip.className = "hint tight mdm-mermaid-err-tip";
-        tip.textContent = `图表没画出来：${F.mermaidErrorHint(err, source)}`;
+        tip.textContent = `图表没画出来：${F.chartErrorHint(kind, err, source)}`;
         pre.before(tip);
         console.warn("[mdread] mermaid", err);
       }
@@ -976,7 +974,7 @@
         const figure = chartBtn.closest(".mdm-mermaid");
         const svg = figure?.querySelector("svg");
         if (!svg) return toast?.("图表尚未渲染");
-        const name = figure.classList.contains("mdm-svg-figure") ? "image.svg" : "mermaid-chart.svg";
+        const name = figure.classList.contains("mdm-svg-figure") ? "image.svg" : F.chartFileName(figure.dataset.chart);
         if (chartBtn.classList.contains("mdm-mermaid-zoom")) {
           lb.open("svg", { figure, name }, "图表 · 滚轮缩放 · 空白处拖动 · 可划词 · 下载为 SVG");
           return;

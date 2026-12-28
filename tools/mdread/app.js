@@ -161,6 +161,7 @@
         kind: source.kind,
         handle: source.kind === "handle" ? source.handle : null,
         rootHandle: source.root?.handle || null,
+        folder: Boolean(source.root?.handle && source.root.docs),
         docPath: source.docPath || "",
         mdmId: source.mdmId || "",
         mdmMode: source.mdmMode || "",
@@ -745,11 +746,13 @@
     try {
       const okRead = await ensureHandlePermission(handle, "read");
       if (!okRead) throw new Error("未获得读文件权限");
-      // 尽量一次要到读写，便于勾选任务写回；拒绝则仍可读
-      await ensureHandlePermission(handle, "readwrite");
+      // 尽量一次要到读写，便于勾选任务写回；拒绝则仍可读。
+      // 从文件夹打开的不再追问写权限，勾选任务时再要。
+      if (!place.root) await ensureHandlePermission(handle, "readwrite");
       const file = await handle.getFile();
       const text = await readTextFile(file);
       if (isBlank(text)) return false;
+      if (!place.root) place = (await knownPlace(handle)) || place;
       source.kind = "handle";
       source.handle = handle;
       source.mdmId = "";
@@ -772,20 +775,32 @@
     void (async () => {
       if (typeof window.showOpenFilePicker === "function") {
         try {
-          const [handle] = await window.showOpenFilePicker({
-            multiple: false,
+          // 可多选：把 .md 和它引用的图片一起选上，图片就能直接显示
+          const handles = await window.showOpenFilePicker({
+            multiple: true,
             types: [
               {
-                description: "Markdown",
+                description: "Markdown（可连同图片一起选）",
                 accept: {
                   "text/markdown": [".md", ".markdown"],
                   "text/plain": [".txt"],
+                  "image/png": [".png"],
+                  "image/jpeg": [".jpg", ".jpeg"],
+                  "image/gif": [".gif"],
+                  "image/webp": [".webp"],
+                  "image/svg+xml": [".svg"],
+                  "image/bmp": [".bmp"],
+                  "image/avif": [".avif"],
+                  "video/mp4": [".mp4"],
+                  "video/webm": [".webm"],
+                  "audio/mpeg": [".mp3"],
+                  "audio/wav": [".wav"],
                 },
               },
             ],
           });
-          if (handle) {
-            await openFromHandle(handle);
+          if (handles?.length) {
+            await openPicked(handles.map((h) => ({ name: h.name, handle: h })));
             return;
           }
         } catch (err) {
@@ -930,13 +945,76 @@
     return null;
   }
 
-  // ---- 本地文件的图片：浏览器不给「同目录」权限，要用户选一次文件夹 ----
+  // ---- 本地文件的图片：浏览器不给「同目录」权限，一次选整个文件夹最省事 ----
   const assetBanner = $("#mr-assets");
   const assetText = $("#mr-assets-text");
   const dirInput = $("#mr-dir");
+  const DOC_RE = /\.(md|markdown|txt)$/i;
+  const isDocName = (name) => DOC_RE.test(String(name || ""));
 
   function dirRoot(handle) {
-    return { handle, read: async (path) => (await fileHandleAt(handle, path)).getFile() };
+    return {
+      handle,
+      name: handle.name || "",
+      handleAt: (path) => fileHandleAt(handle, path),
+      read: async (path) => (await fileHandleAt(handle, path)).getFile(),
+    };
+  }
+
+  const foldPath = (p) => String(p || "").normalize("NFC").toLowerCase();
+
+  /** 一组文件当根目录：webkitdirectory 选的文件夹，或一起选 / 拖进来的文件 */
+  function filesRoot(files, name = "") {
+    const folded = new Map([...files].map(([p, f]) => [foldPath(p), f]));
+    return { files, name, read: async (path) => files.get(path) || folded.get(foldPath(path)) || null };
+  }
+
+  /** 一起拖进来的文件和子文件夹（例如 a.md + assets/） */
+  function bundleRoot(items) {
+    const top = new Map(items.map((it) => [it.name, it]));
+    const handleAt = async (path) => {
+      const [head, ...rest] = String(path).split("/");
+      const it = top.get(head);
+      if (!it?.handle) throw new Error("没有这个文件");
+      if (!rest.length) return it.handle.kind === "file" ? it.handle : Promise.reject(new Error("是文件夹"));
+      return fileHandleAt(it.handle, rest.join("/"));
+    };
+    return {
+      name: "",
+      handleAt,
+      read: async (path) => {
+        const it = top.get(path);
+        if (it?.file && !it.handle) return it.file;
+        return (await handleAt(path)).getFile();
+      },
+    };
+  }
+
+  /** 用过的文件夹记在本机：以后单独打开里面的 .md，图片自动带上 */
+  const ROOTS_KEY = "roots-v1";
+  async function knownRoots() {
+    const list = await sessionIdbGet(ROOTS_KEY).catch(() => null);
+    return Array.isArray(list) ? list : [];
+  }
+  async function rememberRoot(handle) {
+    if (!handle) return;
+    try {
+      const list = [];
+      for (const h of await knownRoots()) if (!(await h.isSameEntry(handle).catch(() => false))) list.push(h);
+      await sessionIdbSet(ROOTS_KEY, [handle, ...list].slice(0, 8));
+    } catch (_) {}
+  }
+  async function knownPlace(fileHandle) {
+    const mdmDir = await mdmIdbGet("kv", MDM_DIR_KEY).catch(() => null);
+    for (const dir of [...(await knownRoots()), mdmDir]) {
+      if (!dir?.resolve) continue;
+      try {
+        if (dir.queryPermission && (await dir.queryPermission({ mode: "read" })) !== "granted") continue;
+        const at = await dir.resolve(fileHandle);
+        if (at?.length) return { root: dirRoot(dir), docPath: at.join("/") };
+      } catch (_) {}
+    }
+    return null;
   }
 
   function showMissingAssets(refs) {
@@ -947,13 +1025,14 @@
     const names = refs.slice(0, 3).join("、") + (refs.length > 3 ? " …" : "");
     assetText.textContent = source.root
       ? `还有 ${refs.length} 个图片 / 媒体没找到：${names}。可换个文件夹再试。`
-      : `本文有 ${refs.length} 个相对路径的图片 / 媒体（${names}）。浏览器不允许网页自动读同目录文件，选一次所在文件夹即可显示。`;
+      : `本文有 ${refs.length} 个相对路径的图片 / 媒体（${names}）。浏览器不允许网页自动读同目录文件，选一次所在文件夹即可显示；下次直接拖入整个文件夹就能一次看全。`;
   }
 
   /** 等用户选好文件夹再继续打开的链接 */
   let pendingRef = "";
 
   async function useAssetRoot(root, docPath) {
+    void rememberRoot(root.handle);
     source.root = root;
     source.docPath = docPath || source.fileName;
     const eng = await ensureEngine();
@@ -966,6 +1045,7 @@
 
   async function pickAssetRoot() {
     if (typeof window.showDirectoryPicker !== "function") {
+      dirMode = "assets";
       dirInput?.click();
       return;
     }
@@ -982,12 +1062,182 @@
   $("#mr-assets-close")?.addEventListener("click", () => {
     assetBanner.hidden = true;
   });
+  /** dirInput 这次是打开文件夹，还是给当前文档补图片 */
+  let dirMode = "assets";
   dirInput?.addEventListener("change", () => {
-    const files = new Map([...dirInput.files].map((f) => [f.webkitRelativePath.split("/").slice(1).join("/"), f]));
+    const list = [...dirInput.files];
     dirInput.value = "";
-    if (!files.size) return;
+    if (!list.length) return;
+    const name = list[0].webkitRelativePath.split("/")[0] || "";
+    const files = new Map(list.map((f) => [f.webkitRelativePath.split("/").slice(1).join("/") || f.name, f]));
+    const root = filesRoot(files, name);
+    if (dirMode === "open") {
+      void openFolder(root).catch((err) => setError(err?.message || String(err)));
+      return;
+    }
     const at = [...files.keys()].find((path) => MP.baseOfPath(path) === source.fileName);
-    void useAssetRoot({ read: async (path) => files.get(path) || null }, at);
+    void useAssetRoot(root, at);
+  });
+
+  /** 文件夹里的文档路径：逐层找，跳过隐藏目录和依赖目录，最多看 4000 项 */
+  async function listFolderDocs(root) {
+    if (root.docs) return root.docs;
+    let paths = [];
+    if (root.files) paths = [...root.files.keys()];
+    else if (root.handle) {
+      let level = [{ dir: root.handle, prefix: "" }];
+      let seen = 0;
+      for (let depth = 0; depth < 4 && level.length && seen < 4000; depth += 1) {
+        const next = [];
+        for (const { dir, prefix } of level) {
+          for await (const entry of dir.values()) {
+            seen += 1;
+            if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
+            const path = prefix + entry.name;
+            if (entry.kind === "directory") next.push({ dir: entry, prefix: `${path}/` });
+            else if (isDocName(entry.name)) paths.push(path);
+            if (seen >= 4000) break;
+          }
+          if (seen >= 4000) break;
+        }
+        level = next;
+        if (paths.length >= 200) break;
+      }
+    }
+    root.docs = MP.rankFolderDocs(paths);
+    return root.docs;
+  }
+
+  async function openInRoot(root, path) {
+    const handle = root.handleAt && (await root.handleAt(path).catch(() => null));
+    if (handle) return openFromHandle(handle, { root, docPath: path });
+    const file = await root.read(path).catch(() => null);
+    if (!file) throw new Error(`没找到：${path}`);
+    return openFile(file, { root, docPath: path });
+  }
+
+  /** 一次打开整个文件夹：先读最靠前的一篇，图片和同目录链接都从这个文件夹取 */
+  async function openFolder(root) {
+    setError("");
+    const docs = await listFolderDocs(root);
+    if (!docs.length) {
+      setError(`文件夹「${root.name || "所选文件夹"}」里没有 .md / .markdown / .txt 文件`);
+      return;
+    }
+    void rememberRoot(root.handle);
+    for (const path of docs.slice(0, 5)) {
+      if ((await openInRoot(root, path)) !== false) return;
+    }
+  }
+
+  async function pickFolder() {
+    if (typeof window.showDirectoryPicker === "function") {
+      try {
+        const dir = await window.showDirectoryPicker({ id: "mdread-folder", mode: "read" });
+        await openFolder(dirRoot(dir));
+        return;
+      } catch (err) {
+        if (err?.name === "AbortError") return;
+        if (err?.name !== "SecurityError") {
+          setError(err?.message || String(err));
+          return;
+        }
+      }
+    }
+    dirMode = "open";
+    dirInput?.click();
+  }
+  $("#mr-open-dir-btn")?.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    void pickFolder();
+  });
+
+  /** 选中或拖入的一批文件 / 文件夹 */
+  async function openPicked(items) {
+    const dirs = items.filter((it) => it.handle?.kind === "directory" || it.dirFiles);
+    const files = items.filter((it) => !dirs.includes(it));
+    const docs = MP.rankFolderDocs(files.filter((it) => isDocName(it.name)).map((it) => it.name));
+    const main = files.find((it) => it.name === docs[0]) || files.find((it) => /^text\//i.test(it.file?.type || ""));
+
+    if (dirs.length === 1 && !files.length) {
+      const d = dirs[0];
+      return openFolder(d.handle ? dirRoot(d.handle) : filesRoot(d.dirFiles, d.name));
+    }
+    if (!main) {
+      if (dirs.length) {
+        const d = dirs[0];
+        return openFolder(d.handle ? dirRoot(d.handle) : filesRoot(d.dirFiles, d.name));
+      }
+      // 阅读中只拖进图片：补给当前文档
+      if (hasDoc && (source.kind === "handle" || source.kind === "blob") && files.length) {
+        const extra = new Map();
+        for (const it of files) extra.set(it.name, it.file || (await it.handle.getFile()));
+        const prev = source.root;
+        const add = filesRoot(extra);
+        await useAssetRoot({ ...add, read: async (p) => (await add.read(p)) || (await prev?.read(p).catch(() => null)) || null }, source.docPath);
+        return;
+      }
+      setError("请选择或拖入 .md / .txt 文件，或包含它们的文件夹");
+      return;
+    }
+    if (items.length === 1) {
+      if (main.handle) return openFromHandle(main.handle);
+      return openFile(main.file);
+    }
+    let root;
+    if (items.some((it) => it.handle)) root = bundleRoot(items);
+    else {
+      const map = new Map(files.map((it) => [it.name, it.file]));
+      for (const d of dirs) for (const [p, f] of d.dirFiles) map.set(`${d.name}/${p}`, f);
+      root = filesRoot(map);
+    }
+    root.docs = docs;
+    // 只选了多篇文档、没带图片时，仍先找记过的文件夹
+    if (main.handle && !dirs.length && files.every((it) => isDocName(it.name))) {
+      const known = await knownPlace(main.handle);
+      if (known) return openFromHandle(main.handle, known);
+    }
+    return openInRoot(root, main.name);
+  }
+
+  const folderBar = $("#mr-folder");
+  const folderSel = $("#mr-folder-docs");
+  let folderShown = null;
+  function syncFolderDocs() {
+    if (!folderBar) return;
+    const root = source.root;
+    const docs = root?.docs || [];
+    folderBar.hidden = docs.length < 2;
+    if (folderBar.hidden) {
+      folderShown = null;
+      return;
+    }
+    if (folderShown !== root) {
+      folderShown = root;
+      $("#mr-folder-name").textContent = `${root.name || "一起打开的文档"} · ${docs.length} 篇`;
+      folderSel.replaceChildren(...docs.map((p) => new Option(p, p)));
+    }
+    folderSel.value = source.docPath;
+  }
+  folderSel?.addEventListener("change", async () => {
+    const root = source.root;
+    const path = folderSel.value;
+    if (!root || path === source.docPath) return;
+    const back = rememberHere();
+    try {
+      if ((await openInRoot(root, path)) === false) {
+        await back();
+        toast(`${path} 是空的`);
+        return;
+      }
+      trail.push(back);
+      history.pushState({ depth: trail.length }, "");
+      setScrollY(0);
+    } catch (err) {
+      setError(err?.message || String(err));
+      syncFolderDocs();
+    }
   });
 
   // ---- 正文里的相对链接 ----
@@ -1024,8 +1274,14 @@
       return item ? () => openMdmDoc({ id: item.id, mode, fileName: path, text: "" }) : null;
     }
     const root = source.root;
-    for (const path of root ? MP.resolveRefCandidates(source.docPath, ref) : []) {
-      const handle = root.handle && (await fileHandleAt(root.handle, path).catch(() => null));
+    if (!root) return null;
+    const cands = MP.resolveRefCandidates(source.docPath, ref);
+    if (root.docs?.length) {
+      const hit = MP.matchDocRef(source.docPath, ref, root.docs);
+      if (hit && !cands.includes(hit)) cands.push(hit);
+    }
+    for (const path of cands) {
+      const handle = root.handleAt && (await root.handleAt(path).catch(() => null));
       if (handle) return () => openFromHandle(handle, { root, docPath: path });
       const file = !root.handle && (await root.read(path).catch(() => null));
       if (file) return () => openFile(file, { root, docPath: path });
@@ -1095,6 +1351,7 @@
     document.title = `${currentName} · MD 阅读`;
     if (titleEl) titleEl.textContent = doc.title || currentName.replace(/\.(md|markdown|txt)$/i, "") || currentName;
     if (assetBanner) assetBanner.hidden = true;
+    syncFolderDocs();
     showDocUi(true);
     const y = preserveScroll ? getScrollY() : 0;
     try {
@@ -1133,8 +1390,9 @@
   }
 
   fileInput?.addEventListener("change", () => {
-    const f = fileInput.files?.[0];
-    if (f) void openFile(f);
+    const list = [...(fileInput.files || [])];
+    if (list.length === 1) void openFile(list[0]);
+    else if (list.length) void openPicked(list.map((f) => ({ name: f.name, file: f }))).catch((err) => setError(err?.message || String(err)));
     try {
       fileInput.value = "";
     } catch (_) {}
@@ -1208,35 +1466,55 @@
   window.addEventListener("drop", (e) => {
     e.preventDefault();
     document.body.classList.remove("is-dragging");
+    // dataTransfer 过了这次事件就失效，先同步取出来
+    const dt = e.dataTransfer;
+    const raw = [...(dt?.items || [])]
+      .filter((it) => it.kind === "file")
+      .map((it) => {
+        let handle = null;
+        try {
+          if (typeof it.getAsFileSystemHandle === "function") handle = it.getAsFileSystemHandle().catch(() => null);
+        } catch (_) {}
+        return { handle, entry: it.webkitGetAsEntry?.() || null, file: it.getAsFile?.() || null };
+      });
+    const plain = [...(dt?.files || [])];
     void (async () => {
-      const items = e.dataTransfer?.items;
-      if (items?.length) {
-        for (const it of items) {
-          if (it.kind !== "file") continue;
-          try {
-            if (typeof it.getAsFileSystemHandle === "function") {
-              const h = await it.getAsFileSystemHandle();
-              if (h?.kind === "file") {
-                const name = h.name || "";
-                if (/\.(md|markdown|txt)$/i.test(name) || !name) {
-                  await openFromHandle(h);
-                  return;
-                }
-              }
-            }
-          } catch (_) {}
-        }
+      const items = [];
+      for (const r of raw) {
+        const handle = r.handle && (await r.handle);
+        if (handle) items.push({ name: handle.name, handle, file: handle.kind === "file" ? r.file : null });
+        else if (r.entry?.isDirectory) items.push({ name: r.entry.name, dirFiles: await readEntryDir(r.entry) });
+        else if (r.file) items.push({ name: r.file.name, file: r.file });
       }
-      const f = [...(e.dataTransfer?.files || [])].find(
-        (x) => /\.(md|markdown|txt)$/i.test(x.name) || /^text\//i.test(x.type || "")
-      );
-      if (!f) {
-        setError("请拖入一个 .md / .txt 文件");
+      if (!items.length) for (const f of plain) items.push({ name: f.name, file: f });
+      if (!items.length) {
+        setError("请拖入 .md / .txt 文件，或包含它们的文件夹");
         return;
       }
-      void openFile(f);
-    })();
+      await openPicked(items);
+    })().catch((err) => setError(err?.message || String(err)));
   });
+
+  /** 没有 FileSystemHandle 的浏览器：把拖进来的文件夹读成文件表 */
+  async function readEntryDir(dirEntry) {
+    const files = new Map();
+    const walk = async (dir, prefix, depth) => {
+      const reader = dir.createReader();
+      for (;;) {
+        const batch = await new Promise((res, rej) => reader.readEntries(res, rej));
+        if (!batch.length) return;
+        for (const en of batch) {
+          if (files.size >= 4000) return;
+          if (en.name.startsWith(".") || en.name === "node_modules") continue;
+          if (en.isDirectory) {
+            if (depth < 6) await walk(en, `${prefix}${en.name}/`, depth + 1);
+          } else files.set(prefix + en.name, await new Promise((res, rej) => en.file(res, rej)));
+        }
+      }
+    };
+    await walk(dirEntry, "", 0);
+    return files;
+  }
 
   const HANDOFF_MAX_AGE_MS = 60 * 1000;
   const allowHandoff = (() => {
@@ -1341,7 +1619,15 @@
     if (!btn) return;
     btn.textContent = `继续读 ${sess.fileName || sess.name || "上次的文件"}`;
     btn.hidden = false;
-    btn.onclick = () => void openFromHandle(sess.handle, place);
+    btn.onclick = async () => {
+      // 图片所在的文件夹也一起要回权限
+      if (!place.root && sess.rootHandle && (await ensureHandlePermission(sess.rootHandle, "read"))) {
+        place.root = dirRoot(sess.rootHandle);
+        place.docPath = sess.docPath;
+        if (sess.folder) await listFolderDocs(place.root).catch(() => null);
+      }
+      void openFromHandle(sess.handle, place);
+    };
   }
 
   async function restoreSession() {
@@ -1360,6 +1646,7 @@
     try {
       const granted = async (h) => !h?.queryPermission || (await h.queryPermission({ mode: "read" })) === "granted";
       const root = sess.rootHandle && (await granted(sess.rootHandle)) ? dirRoot(sess.rootHandle) : null;
+      if (root && sess.folder) await listFolderDocs(root).catch(() => null);
       if (sess.kind === "handle" && sess.handle) {
         const place = { root, docPath: root ? sess.docPath : "" };
         if (!(await granted(sess.handle))) {

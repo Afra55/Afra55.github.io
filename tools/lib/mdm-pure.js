@@ -444,6 +444,19 @@
     return same.length === 1 ? same[0] : same.includes(base) ? base : null;
   }
 
+  /**
+   * 文件夹里可阅读的文档，最该先打开的排前面：
+   * 浅层优先，同层 README / index 优先；有 Markdown 时不列 .txt。
+   */
+  function rankFolderDocs(paths) {
+    const all = [...(paths || [])].filter((p) => !String(p).split("/").some((seg) => seg.startsWith(".") || seg === "node_modules"));
+    const md = all.filter((p) => /\.(md|markdown)$/i.test(p));
+    const list = md.length ? md : all.filter((p) => /\.txt$/i.test(p));
+    const depth = (p) => p.split("/").length;
+    const lead = (p) => (/^(readme|index|home|首页|目录)\./i.test(baseOfPath(p)) ? 0 : 1);
+    return list.sort((a, b) => depth(a) - depth(b) || lead(a) - lead(b) || a.localeCompare(b, "zh", { numeric: true }));
+  }
+
   /** 表格行 → 单元格；`\|` 是单元格里的竖线，不是分隔 */
   function splitTableRow(line) {
     return String(line)
@@ -906,6 +919,7 @@
     collectRawRefs,
     rewriteRefs,
     matchDocRef,
+    rankFolderDocs,
     parseTableAt,
     buildTable,
     replaceDocRefs,
