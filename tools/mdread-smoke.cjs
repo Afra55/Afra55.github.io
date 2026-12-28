@@ -59,7 +59,28 @@ sankey-beta
 \`\`\`plantuml
 A -> B
 \`\`\`
+
+\`\`\`dot
+digraph { 甲 -> 乙 }
+\`\`\`
+
+\`\`\`chart
+{"type":"bar","data":{"labels":["一","二"],"datasets":[{"label":"量","data":[1,2]}]}}
+\`\`\`
+
+\`\`\`wavedrom
+{signal:[{name:"clk",wave:"p..."}]}
+\`\`\`
+
+\`\`\`svg
+<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><script>window.pwned=1</script><rect width="40" height="20" onclick="window.pwned=1"/></svg>
+\`\`\`
+
+\`\`\`gnuplot
+plot sin(x)
+\`\`\`
 `;
+const CHARTS = 8;
 
 async function main() {
   const executablePath = chromePath();
@@ -88,7 +109,7 @@ async function main() {
     await page.emulateMediaFeatures([{ name: "prefers-color-scheme", value: "dark" }]);
     await page.goto(`http://127.0.0.1:${server.address().port}/tools/mdread/index.html`, { waitUntil: "load" });
     await (await page.$("#mr-file")).uploadFile(file);
-    await page.waitForFunction(() => document.querySelectorAll(".mdm-mermaid svg").length === 3, { timeout: 60000 });
+    await page.waitForFunction((n) => document.querySelectorAll(".mdm-mermaid svg").length === n, { timeout: 90000 }, CHARTS);
 
     const look = () =>
       page.evaluate(() => {
@@ -129,6 +150,8 @@ async function main() {
     assert(text.root >= 1, "sqrt sign should survive sanitizing");
     assert(/暂不支持/.test(text.note), "unsupported chart should say so");
     assert(text.sankey, "chinese sankey labels");
+    const svgChart = await page.evaluate(() => ({ pwned: window.pwned, html: document.querySelector('.mdm-mermaid[data-chart="svg"]').innerHTML }));
+    assert(!svgChart.pwned && !/<script|onclick/i.test(svgChart.html), "svg chart must be sanitized");
 
     // 放大 + 下载：记录 a[download]，读回内容核对
     const zoomAndSave = (btnSel, i) =>
@@ -173,7 +196,7 @@ async function main() {
         },
         { btnSel, i }
       );
-    for (const i of [0, 1, 2]) {
+    for (let i = 0; i < CHARTS; i += 1) {
       const r = await zoomAndSave(".mdm-mermaid-zoom", i);
       assert(r.opaque.every(Boolean), `chart ${i} transparent layer: ${r.opaque}`);
       assert(r.inside, `chart ${i} should fit the stage`);
@@ -201,6 +224,50 @@ async function main() {
     await page.waitForFunction(() => /要打开「别篇\.md」/.test(document.getElementById("mr-assets-text").textContent), { timeout: 5000 });
     assert(new URL(page.url()).pathname.endsWith("/mdread/index.html"), `link left the reader: ${page.url()}`);
     console.log("STEP link-ok");
+
+    // 一次选整个文件夹：图片和同目录链接都直接可用
+    await page.evaluate(async (png) => {
+      const opfs = await navigator.storage.getDirectory();
+      const dir = await opfs.getDirectoryHandle("笔记", { create: true });
+      const put = async (d, name, data) => {
+        const w = await (await d.getFileHandle(name, { create: true })).createWritable();
+        await w.write(data);
+        await w.close();
+      };
+      const assets = await dir.getDirectoryHandle("assets", { create: true });
+      await put(assets, "a.png", Uint8Array.from(atob(png), (c) => c.charCodeAt(0)));
+      await put(dir, "README.md", "# 首页\n\n![a](assets/a.png)\n\n[去第二篇](第二篇.md)\n");
+      await put(dir, "第二篇.md", "# 第二篇\n\n![b](./assets/a.png)\n");
+      window.showDirectoryPicker = async () => dir;
+      document.getElementById("mr-open-dir-btn").click();
+    }, PNG);
+    const imgShown = (title) =>
+      page.waitForFunction(
+        (t) => {
+          const img = document.querySelector("#mr-preview img[data-mdread-asset]");
+          return document.querySelector("#mr-preview h1")?.textContent === t && img?.complete && img.naturalWidth > 0;
+        },
+        { timeout: 20000 },
+        title
+      );
+    await imgShown("首页");
+    assert(await page.$eval("#mr-assets", (e) => e.hidden), "folder open should not miss images");
+    assert((await page.$$eval("#mr-folder-docs option", (o) => o.length)) === 2, "folder doc switcher");
+    await page.click("#mr-preview a[data-md-ref]");
+    await imgShown("第二篇");
+    console.log("STEP folder-ok");
+
+    // 一起选 .md 和图片
+    await page.evaluate(async (png) => {
+      const dt = new DataTransfer();
+      dt.items.add(new File(["# 多选\n\n![c](img/c.png)\n"], "多选.md", { type: "text/markdown" }));
+      dt.items.add(new File([Uint8Array.from(atob(png), (c) => c.charCodeAt(0))], "c.png", { type: "image/png" }));
+      const input = document.getElementById("mr-file");
+      input.files = dt.files;
+      input.dispatchEvent(new Event("change"));
+    }, PNG);
+    await imgShown("多选");
+    console.log("STEP multi-ok");
 
     assert(!errors.length, `pageerror: ${errors.join("; ")}`);
     console.log("mdread-smoke ok (theme/charts/lightbox/download/task/restore/link)");

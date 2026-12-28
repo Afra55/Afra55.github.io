@@ -28,11 +28,11 @@
       }
     } catch (_) {}
   </script>
-  <link rel="stylesheet" href="./app.css?v=32" />
+  <link rel="stylesheet" href="./app.css?v=33" />
 </head>
 <body>
   <!-- 隐藏选文件：空态点击 / 程序化打开用；无顶部按钮 -->
-  <input id="mr-file" type="file" accept=".md,.markdown,.txt,text/markdown,text/plain" hidden />
+  <input id="mr-file" type="file" multiple accept=".md,.markdown,.txt,text/markdown,text/plain,image/*,video/*,audio/*" hidden />
   <input id="mr-dir" type="file" webkitdirectory hidden />
 
   <p class="error" id="mr-error" hidden></p>
@@ -50,6 +50,10 @@
         <h1 class="doc-title" id="mr-title"></h1>
         <button type="button" class="ghost-btn doc-theme-btn" id="mr-doc-theme-btn">配色</button>
       </div>
+      <label class="folder-docs" id="mr-folder" hidden>
+        <span id="mr-folder-name"></span>
+        <select id="mr-folder-docs" aria-label="切换文件夹里的文档"></select>
+      </label>
       <div class="asset-banner" id="mr-assets" role="status" hidden>
         <span id="mr-assets-text"></span>
         <button type="button" class="ghost-btn" id="mr-assets-pick">选择所在文件夹</button>
@@ -109,12 +113,13 @@
         aria-label="点击选择 Markdown 文件，也可拖入"
       >
         <span class="empty-zone-mark" aria-hidden="true"></span>
-        <p class="empty-zone-title">把文件拖到这里</p>
-        <p class="empty-zone-sub">支持 .md · .markdown · .txt</p>
+        <p class="empty-zone-title">把文件或文件夹拖到这里</p>
+        <p class="empty-zone-sub">支持 .md · .markdown · .txt · 拖入整个文件夹可一次显示文中图片</p>
       </div>
 
       <div class="empty-actions">
         <button type="button" class="empty-cta" id="mr-open-btn">打开文件</button>
+        <button type="button" class="ghost-btn empty-secondary" id="mr-open-dir-btn" title="选一次文件夹，打开里面的 Markdown 并显示全部图片">打开文件夹（含图片）</button>
         <button type="button" class="ghost-btn empty-secondary" id="mr-paste-btn">粘贴文本</button>
         <button type="button" class="ghost-btn empty-secondary" id="mr-resume" hidden></button>
       </div>
@@ -161,9 +166,9 @@
     </div>
   </div>
 
-  <script src="../lib/mdm-pure.js?v=32" defer></script>
-  <script src="../lib/md-figure.js?v=32" defer></script>
-  <script src="./preview.js?v=32" defer></script>
-  <script src="./app.js?v=32" defer></script>
+  <script src="../lib/mdm-pure.js?v=33" defer></script>
+  <script src="../lib/md-figure.js?v=33" defer></script>
+  <script src="./preview.js?v=33" defer></script>
+  <script src="./app.js?v=33" defer></script>
 </body>
 </html>

@@ -65,8 +65,7 @@ t("图表类型：跳过 front-matter 与注释", () => {
   assert.strictEqual(F.mermaidKind(""), "");
 });
 
-t("出错提示说人话：ZenUML 不支持、中文要引号、认不出类型", () => {
-  assert.ok(/ZenUML.*不支持/.test(F.mermaidErrorHint(new Error("No diagram type detected"), "zenuml\n A->B")));
+t("出错提示说人话：中文要引号、认不出类型", () => {
   assert.ok(/双引号/.test(F.mermaidErrorHint(new Error("Lexical error on line 2."), "xychart-beta\n x-axis [一月]")));
   assert.ok(/图表类型/.test(F.mermaidErrorHint(new Error("No diagram type detected matching"), "随便写")));
   assert.strictEqual(F.mermaidErrorHint(new Error("Parse error on line 3"), "flowchart TD\n A -->"), "Parse error on line 3");

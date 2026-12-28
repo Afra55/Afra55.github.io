@@ -160,7 +160,6 @@
   function mermaidErrorHint(err, source) {
     const raw = String(err?.message || err || "").replace(/\s+/g, " ").trim();
     const kind = mermaidKind(source);
-    if (kind === "zenuml") return "ZenUML 需要额外插件，暂不支持；可改用 sequenceDiagram";
     if (/No diagram type detected/i.test(raw)) return "认不出图表类型，请检查第一行（例如 flowchart TD）";
     if (NON_ASCII.test(String(source || "")) && /Lexical error|Lexer error|unexpected character/i.test(raw)) {
       return `${kind || "这类图"} 里的中文名称要用英文双引号包起来，例如 "一月"`;
@@ -180,36 +179,234 @@
     return CODE_EXT[lang] || lang.replace(/[^a-z0-9]+/g, "") || "txt";
   }
 
+  // ---- 图表语言 ----
+  /** 代码块语言 → 渲染器。mermaid / sequence 走 Mermaid，其余走 md-charts.js */
+  const CHART_LANGS = {
+    mermaid: "mermaid", mmd: "mermaid",
+    plantuml: "plantuml", puml: "plantuml", uml: "plantuml",
+    dot: "graphviz", graphviz: "graphviz", gv: "graphviz", viz: "graphviz",
+    neato: "graphviz", fdp: "graphviz", sfdp: "graphviz", circo: "graphviz", twopi: "graphviz",
+    echarts: "echarts", echart: "echarts",
+    vega: "vega", "vega-lite": "vega", vegalite: "vega", vl: "vega",
+    chart: "chartjs", chartjs: "chartjs", "chart-js": "chartjs",
+    zenuml: "zenuml",
+    wavedrom: "wavedrom", wavejson: "wavedrom",
+    markmap: "markmap",
+    d2: "d2",
+    drawio: "drawio", "draw-io": "drawio", diagramsnet: "drawio", mxgraph: "drawio",
+    flow: "flowchart", flowchartjs: "flowchart", "flowchart-js": "flowchart",
+    seq: "sequence", sequence: "sequence", "js-sequence": "sequence",
+    nomnoml: "nomnoml",
+    abc: "abc", abcjs: "abc",
+    plotly: "plotly",
+    bytefield: "bytefield", "bytefield-svg": "bytefield",
+    svgbob: "svgbob", bob: "svgbob",
+    svg: "svg",
+    geojson: "geojson",
+  };
+  const CHART_NAMES = {
+    mermaid: "Mermaid", plantuml: "PlantUML", graphviz: "Graphviz", echarts: "ECharts", vega: "Vega",
+    chartjs: "Chart.js", zenuml: "ZenUML", wavedrom: "WaveDrom", markmap: "Markmap", d2: "D2",
+    drawio: "draw.io", flowchart: "flowchart.js", sequence: "js-sequence", nomnoml: "nomnoml",
+    abc: "ABC 乐谱", plotly: "Plotly", bytefield: "Bytefield", svgbob: "Svgbob", svg: "SVG", geojson: "GeoJSON",
+  };
+
+  const own = (o, k) => (Object.prototype.hasOwnProperty.call(o, k) ? o[k] : undefined);
+
+  /** 代码块语言是否是能画的图表；返回渲染器名 */
+  function chartKindOfLang(lang) {
+    return own(CHART_LANGS, String(lang || "").trim().toLowerCase()) || "";
+  }
+
+  /** 结合源码定渲染器：Mermaid 里的 zenuml 交给 ZenUML；flowchart 写法像 Mermaid 时也认 */
+  function chartKind(lang, source) {
+    const kind = chartKindOfLang(lang);
+    if (kind === "mermaid" && mermaidKind(source).toLowerCase() === "zenuml") return "zenuml";
+    if (kind === "flowchart" && /^(flowchart|graph)\b/.test(mermaidKind(source))) return "mermaid";
+    if (kind === "sequence" && mermaidKind(source) === "sequenceDiagram") return "mermaid";
+    return kind;
+  }
+
+  /** 标题 id 若叫 mermaid 之类，会顶掉同名的全局库变量 */
+  const GLOBAL_IDS = new Set(["mermaid", "jsyaml", "html2canvas", "hljs", "echarts", "Viz", "ABCJS", "WaveSkin", "flowchart", "markdownit", "DOMPurify"]);
+  const safeHeadingId = (id) => (GLOBAL_IDS.has(id) ? `${id}-h` : id);
+
+  const chartLangOf = (code) => (String(code?.className || "").match(/language-([\w-]+)/) || [])[1]?.toLowerCase() || "";
+
+  /** 预览里待画的图表代码块 */
+  function chartBlocks(root) {
+    const out = [];
+    root.querySelectorAll('pre.mdm-mermaid-pre > code[class*="language-"], pre > code.language-mermaid').forEach((code) => {
+      const lang = chartLangOf(code);
+      const source = (code.textContent || "").trim();
+      const kind = chartKind(lang, source);
+      if (kind && source) out.push({ pre: code.parentElement, lang, kind, source });
+    });
+    return out;
+  }
+
+  /** 图表代码块的占位：保留源码，等渲染器换成 SVG */
+  function chartPlaceholder(lang, source) {
+    const L = String(lang || "").trim().toLowerCase();
+    return `<pre class="mdm-mermaid-pre"><code class="language-${L}">${escapeXml(source)}</code></pre>`;
+  }
+
+  const usesMermaid = (kind) => !kind || kind === "mermaid" || kind === "sequence";
+
+  /** js-sequence 语法 → Mermaid sequenceDiagram */
+  function sequenceToMermaid(source) {
+    const ids = new Map();
+    const lines = ["sequenceDiagram"];
+    const id = (name) => {
+      const n = String(name).trim().replace(/^"(.*)"$/, "$1");
+      if (!ids.has(n)) {
+        ids.set(n, `p${ids.size}`);
+        lines.push(`participant p${ids.size - 1} as ${n}`);
+      }
+      return ids.get(n);
+    };
+    const text = (s) => String(s || "").replace(/\\n/g, "<br/>").replace(/;/g, "#59;").trim() || " ";
+    for (const raw of String(source || "").split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line || line.startsWith("#")) continue;
+      let m;
+      if ((m = line.match(/^title\s*:\s*(.*)$/i))) lines.push(`title ${text(m[1])}`);
+      else if ((m = line.match(/^participant\s+(.+?)(?:\s+as\s+(\S+))?$/i))) {
+        const key = id(m[1]);
+        if (m[2]) ids.set(m[2], key);
+      } else if ((m = line.match(/^note\s+(left of|right of|over)\s+([^:]+):\s*(.*)$/i))) {
+        lines.push(`Note ${m[1].toLowerCase()} ${m[2].split(",").map(id).join(",")}: ${text(m[3])}`);
+      } else if ((m = line.match(/^(.+?)\s*(-->>|->>|-->|->)\s*([^:]+):\s*(.*)$/))) {
+        const arrow = { "->": "->>", "-->": "-->>", "->>": "->", "-->>": "-->" }[m[2]];
+        const a = id(m[1]);
+        const b = id(m[3]);
+        lines.push(`${a}${arrow}${b}: ${text(m[4])}`);
+      } else throw new Error(`看不懂这一行：${line.slice(0, 60)}`);
+    }
+    return lines.join("\n");
+  }
+
+  /** 交给 Mermaid 的源码 */
+  const mermaidSource = (kind, source) => (kind === "sequence" ? sequenceToMermaid(source) : source);
+
+  const SELF_SRC = typeof document !== "undefined" ? document.currentScript?.src || "" : "";
+  /** tools/ 根地址：脚本可能是 blob 注入的，这时从页面地址推 */
+  function toolsBase() {
+    if (/^https?:.*\/lib\/md-figure\.js/.test(SELF_SRC)) return new URL("../", SELF_SRC).href;
+    const resolve = window.resolveToolsAssetUrl || window.DevToolsResolveToolsAsset;
+    if (typeof resolve === "function") return new URL("../", new URL(resolve("lib/md-figure.js"), document.baseURI)).href;
+    const u = new URL(document.baseURI);
+    const at = u.pathname.indexOf("/tools");
+    if (at >= 0) return `${u.origin}${u.pathname.slice(0, at)}/tools/`;
+    return new URL("./", u).href;
+  }
+  function chartLibUrl(file) {
+    const u = new URL(`lib/${file}`, toolsBase());
+    const ver = window.TOOLS_BUILD || (/^https?:/.test(SELF_SRC) ? new URL(SELF_SRC).searchParams.get("v") : "");
+    if (ver) u.searchParams.set("v", ver);
+    return u.href;
+  }
+  function chartVendorUrl(file) {
+    return new URL(`vendor/mdcharts/${file}`, toolsBase()).href;
+  }
+
+  const loading = new Map();
+  function loadOnce(key, url, probe) {
+    if (probe()) return Promise.resolve(probe());
+    if (!loading.has(key)) {
+      const job = new Promise((resolve, reject) => {
+        const s = document.createElement("script");
+        s.src = url;
+        s.async = true;
+        s.onload = () => (probe() ? resolve(probe()) : reject(new Error(`图表库未就绪：${key}`)));
+        s.onerror = () => {
+          s.remove();
+          reject(new Error(`图表库加载失败：${key}，请检查网络`));
+        };
+        document.head.appendChild(s);
+      }).catch((err) => {
+        loading.delete(key);
+        throw err;
+      });
+      loading.set(key, job);
+    }
+    return loading.get(key);
+  }
+
+  /** 按需加载图表库；工具站走 DevToolsLazy，阅读页直接按相对地址取 */
+  async function loadChartVendor(name) {
+    const probe = name === "js-yaml" ? () => window.jsyaml : () => window.DevToolsMdChartVendors?.[name];
+    if (probe()) return probe();
+    const lazy = window.DevToolsLazy;
+    if (lazy?.loadVendor) {
+      await lazy.loadVendor(name === "js-yaml" ? "js-yaml" : `mdchart-${name}`);
+      if (probe()) return probe();
+    }
+    const url = name === "js-yaml" ? new URL("vendor/js-yaml.min.js", toolsBase()).href : chartVendorUrl(`${name}.js`);
+    return loadOnce(name, url, probe);
+  }
+
+  async function ensureCharts() {
+    const probe = () => window.DevToolsMdCharts;
+    if (probe()) return probe();
+    if (window.DevToolsLazy?.loadVendor) {
+      await window.DevToolsLazy.loadVendor("mdcharts");
+      if (probe()) return probe();
+    }
+    return loadOnce("mdcharts", chartLibUrl("md-charts.js"), probe);
+  }
+
+  /** 画一张非 Mermaid 图表，返回 SVG 文本 */
+  async function renderChart(kind, source, scheme, width, lang) {
+    const lib = await ensureCharts();
+    let timer;
+    try {
+      return await Promise.race([
+        lib.render(kind, source, scheme, width, lang),
+        new Promise((_, rej) => (timer = setTimeout(() => rej(new Error("渲染超时")), 60000))),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function chartErrorHint(kind, err, source) {
+    if (!kind || kind === "mermaid") return mermaidErrorHint(err, source);
+    const raw = String(err?.message || err || "").replace(/\s+/g, " ").trim();
+    return `${CHART_NAMES[kind] || kind}：${raw.slice(0, 160) || "语法有误"}`;
+  }
+
+  const chartFileName = (kind) => `${kind || "mermaid"}-chart.svg`;
+
   const UNSUPPORTED_CHARTS = {
-    plantuml: "PlantUML",
-    puml: "PlantUML",
-    dot: "Graphviz",
-    graphviz: "Graphviz",
-    echarts: "ECharts",
-    vega: "Vega",
-    "vega-lite": "Vega-Lite",
-    chart: "Chart.js",
-    chartjs: "Chart.js",
-    flow: "flowchart.js",
-    seq: "js-sequence",
-    sequence: "js-sequence",
-    wavedrom: "WaveDrom",
-    markmap: "Markmap",
-    d2: "D2",
-    drawio: "draw.io",
-    zenuml: "ZenUML",
+    excalidraw: ["Excalidraw", "官方渲染库体积过大且依赖在线字体，可在画板里导出 SVG 后插入"],
+    gnuplot: ["Gnuplot", "需要本机程序"],
+    tikz: ["TikZ", "需要完整的 LaTeX 排版环境"],
+    pgfplots: ["PGFPlots", "需要完整的 LaTeX 排版环境"],
+    asymptote: ["Asymptote", "需要本机程序"],
+    blockdiag: ["BlockDiag", "需要 Python 运行环境"],
+    seqdiag: ["SeqDiag", "需要 Python 运行环境"],
+    actdiag: ["ActDiag", "需要 Python 运行环境"],
+    nwdiag: ["NwDiag", "需要 Python 运行环境"],
+    packetdiag: ["PacketDiag", "需要 Python 运行环境"],
+    rackdiag: ["RackDiag", "需要 Python 运行环境"],
+    ditaa: ["Ditaa", "需要 Java 运行环境"],
+    structurizr: ["Structurizr", "需要服务端渲染"],
+    umlet: ["UMLet", "需要 Java 运行环境"],
+    symbolator: ["Symbolator", "需要 Python 运行环境"],
+    topojson: ["TopoJSON", "请改用 GeoJSON"],
+    highcharts: ["Highcharts", "商业授权，不能随站分发"],
   };
 
   /** 认得出但画不了的图表语言：在代码块上方明说，不装作支持 */
   function noteUnsupportedCharts(root) {
     root.querySelectorAll('pre > code[class*="language-"]').forEach((code) => {
-      const lang = (code.className.match(/language-([\w-]+)/) || [])[1]?.toLowerCase();
-      const name = UNSUPPORTED_CHARTS[lang];
+      const hit = own(UNSUPPORTED_CHARTS, chartLangOf(code));
       const pre = code.parentElement;
-      if (!name || pre.previousElementSibling?.classList.contains("mdm-chart-note")) return;
+      if (!hit || pre.previousElementSibling?.classList.contains("mdm-chart-note")) return;
       const p = document.createElement("p");
       p.className = "hint tight mdm-chart-note";
-      p.textContent = `${name} 图暂不支持渲染，按源码显示（支持 Mermaid）`;
+      p.textContent = `${hit[0]} 图暂不支持渲染（${hit[1]}），按源码显示`;
       pre.before(p);
     });
   }
@@ -612,6 +809,21 @@
     prepareMermaid,
     mermaidErrorHint,
     codeExt,
+    CHART_LANGS,
+    chartKindOfLang,
+    safeHeadingId,
+    chartKind,
+    chartBlocks,
+    chartPlaceholder,
+    usesMermaid,
+    sequenceToMermaid,
+    mermaidSource,
+    chartLibUrl,
+    chartVendorUrl,
+    loadChartVendor,
+    renderChart,
+    chartErrorHint,
+    chartFileName,
     noteUnsupportedCharts,
     chooseExportBox,
     measureSvg,

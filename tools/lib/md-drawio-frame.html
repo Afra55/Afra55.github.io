@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <!-- 只在这个隔离页里跑 draw.io：除本站脚本外一律断网 -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src data: blob:; worker-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'" />
+  <title>draw.io</title>
+  <script>
+    window.onDrawioViewerLoad = function () {};
+    window.mxLoadResources = false;
+    window.mxLoadStylesheets = false;
+    window.EXPORT_URL = null;
+    window.PROXY_URL = "about:blank";
+    window.STYLE_PATH = "about:blank";
+    window.SHAPES_PATH = "about:blank";
+    window.STENCIL_PATH = "about:blank";
+    window.DRAW_MATH_URL = "about:blank";
+    window.GRAPH_IMAGE_PATH = "about:blank";
+    window.mxImageBasePath = "about:blank";
+    window.mxBasePath = "about:blank";
+    window.DRAWIO_SERVER_URL = "about:blank";
+    window.DRAWIO_BASE_URL = "about:blank";
+    window.ICONSEARCH_PATH = "about:blank";
+    window.ICON_SERVICE_PATH = "about:blank";
+    window.GENERATE_URL = "about:blank";
+  </script>
+  <script src="../vendor/mdcharts/drawio.js"></script>
+</head>
+<body>
+  <script>
+    GraphViewer.prototype.installDarkModeListener = function () { this.darkModeChanged(); };
+    window.renderDrawio = function (xml, scheme) {
+      var doc = mxUtils.parseXml(xml);
+      var root = doc.documentElement;
+      if (!root || !/^(mxfile|mxGraphModel)$/.test(root.nodeName)) throw new Error("需要 <mxfile> 或 <mxGraphModel> 开头的 draw.io XML");
+      var box = document.createElement("div");
+      box.style.cssText = "width:1600px;height:1200px;position:relative;";
+      document.body.appendChild(box);
+      var viewer = new GraphViewer(box, root, {
+        "dark-mode": scheme,
+        toolbar: "",
+        lightbox: false,
+        "auto-fit": false,
+        responsive: false,
+        "check-visible-state": false,
+      });
+      try {
+        var graph = viewer.graph;
+        var svg = graph.getSvg(null, 1, 12, false, true, true, true, null, "_blank", false, false, scheme, "diagram", null, true, true);
+        return new XMLSerializer().serializeToString(svg);
+      } finally {
+        try { viewer.graph.destroy(); } catch (_) {}
+        box.remove();
+      }
+    };
+  </script>
+</body>
+</html>
