@@ -1061,9 +1061,12 @@
           return;
         }
         if (act === "html") {
-          const html = `<!doctype html><meta charset="utf-8"><style>table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:.35rem}</style>${plainTable(table).outerHTML}`;
-          downloadBlob(new Blob([html], { type: "text/html;charset=utf-8" }), "table.html");
-          toast?.("已下载 table.html");
+          const body = plainTable(table).outerHTML;
+          void F.katexCssFor(body, `${VENDOR_BASE}katex/`).then((css) => {
+            const html = `<!doctype html><meta charset="utf-8"><style>table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:.35rem}${css}</style>${body}`;
+            downloadBlob(new Blob([html], { type: "text/html;charset=utf-8" }), "table.html");
+            toast?.("已下载 table.html");
+          });
           return;
         }
         if (act === "zoom") {

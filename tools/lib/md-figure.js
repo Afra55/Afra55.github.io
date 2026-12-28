@@ -447,6 +447,33 @@
     return Math.min(max, (stageW * 0.96) / w, (stageH * 0.96) / h);
   }
 
+  let katexCss = null;
+  /**
+   * 导出的独立 HTML 带公式时，KaTeX 样式和字体必须一起内嵌，否则根号会撑出几千像素宽。
+   * @param {string} html 要导出的片段；没有公式返回空串
+   * @param {string} base vendor/katex/ 的地址
+   */
+  async function katexCssFor(html, base) {
+    if (!/class="katex/.test(html)) return "";
+    katexCss ??= (async () => {
+      const root = new URL(base, document.baseURI);
+      let css = await (await fetch(new URL("katex.min.css", root))).text();
+      for (const file of new Set([...css.matchAll(/url\((fonts\/[^)]+\.woff2)\)/g)].map((m) => m[1]))) {
+        const bytes = new Uint8Array(await (await fetch(new URL(file, root))).arrayBuffer());
+        let bin = "";
+        for (const b of bytes) bin += String.fromCharCode(b);
+        css = css.split(file).join(`data:font/woff2;base64,${btoa(bin)}`);
+      }
+      return css.replace(/,\s*url\(fonts\/[^)]+\)\s*format\([^)]*\)/g, "");
+    })();
+    try {
+      return await katexCss;
+    } catch (_) {
+      katexCss = null;
+      return "";
+    }
+  }
+
   // ---- 渲染安全与兼容 ----
   /** markdown-it 默认拦掉 SVG data URL，图片会变成一长串源码；<img> 里的 SVG 不执行脚本，可放行 */
   function allowSvgDataImages(md) {
@@ -538,6 +565,7 @@
     choosePlate,
     plateForImage,
     fitScale,
+    katexCssFor,
     allowSvgDataImages,
     sanitizeHtml,
     parkRelativeAssets,

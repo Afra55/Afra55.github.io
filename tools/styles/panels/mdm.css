@@ -21,6 +21,8 @@
   z-index: 5;
 }
 .mdm-topbar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+/* 按钮类的 display 会盖过 [hidden]：不加这条，已连接时仍会露出「选择文件夹」 */
+.mdm-topbar [hidden] { display: none !important; }
 .mdm-path-banner {
   display: flex;
   flex-wrap: wrap;
@@ -271,16 +273,17 @@
   width: 96vw;
   height: 94vh;
   max-height: 94vh;
-  /* 必须不透明主题底：panel-strong 带 alpha，图表 SVG 又是透明底，会透出正文 */
+  /* 弹层、舞台、图表、表格一律铺不透明主题底：panel-strong 带 alpha，会透出正文看不清 */
   background: var(--bg-0);
   color: var(--ink);
   border-radius: 12px;
   box-shadow: 0 22px 64px rgba(0, 0, 0, 0.45);
 }
 .mdm-lightbox::backdrop {
-  background: color-mix(in srgb, var(--bg-0) 72%, transparent);
+  background: color-mix(in srgb, var(--bg-0, #0b1320) 88%, #000);
 }
 .mdm-lightbox-inner {
+  position: relative;
   display: grid;
   grid-template-rows: auto minmax(0, 1fr) auto;
   gap: 0.55rem;
@@ -329,9 +332,11 @@
   height: auto;
   transform: translate(-50%, -50%);
   transform-origin: center center;
+  background: var(--bg-0);
   user-select: none;
   -webkit-user-drag: none;
 }
+.mdm-lightbox-img[hidden] { display: none; }
 /* 活 SVG：可划词复制；空白处拖动画布 */
 .mdm-lightbox-svghost {
   position: absolute;
@@ -348,18 +353,18 @@
   display: block;
   max-width: none;
   height: auto;
-  overflow: visible;
+  background: var(--bg-0);
 }
 .mdm-lightbox-svghost[hidden] { display: none !important; }
 /* 代码放大：舞台本身当 pre 底，代码铺满阅读，勿再做浮层卡片 */
 .mdm-lightbox-stage.is-code-mode {
-  background: rgba(0, 0, 0, 0.3);
+  background: color-mix(in srgb, #000 30%, var(--bg-0));
   overflow: auto;
   cursor: text;
   touch-action: pan-x pan-y;
 }
 html[data-theme-scheme="light"] .mdm-lightbox-stage.is-code-mode {
-  background: rgba(0, 0, 0, 0.06);
+  background: color-mix(in srgb, #000 6%, var(--bg-0));
 }
 .mdm-lightbox-codehost {
   position: absolute;
@@ -406,10 +411,11 @@ html[data-theme-scheme="light"] .mdm-lightbox-codehost {
   top: 50%;
   max-width: none;
   max-height: none;
+  width: max-content;
   margin: 0;
   padding: 0.75rem;
   border-radius: 8px;
-  background: var(--panel-strong, rgba(0, 0, 0, 0.25));
+  background: var(--bg-0);
   transform: translate(-50%, -50%);
   transform-origin: center center;
   overflow: visible;
@@ -423,16 +429,35 @@ html[data-theme-scheme="light"] .mdm-lightbox-codehost {
   min-width: 100%;
   background: var(--bg-0, #111);
 }
+/* 长文字单元格折行，否则一格拉成几千像素，整表缩到看不清 */
 .mdm-lightbox-tablehost th,
 .mdm-lightbox-tablehost td {
   border: 1px solid var(--line);
   padding: 0.35rem 0.65rem;
-  white-space: nowrap;
+  max-width: 26rem;
 }
 .mdm-lightbox-tablehost th {
-  background: color-mix(in srgb, var(--ink) 8%, transparent);
+  background: color-mix(in srgb, var(--ink) 8%, var(--bg-0));
 }
 .mdm-lightbox-tablehost[hidden] { display: none !important; }
+.mdm-lightbox-toast {
+  position: absolute;
+  left: 50%;
+  bottom: 4.2rem;
+  transform: translateX(-50%);
+  z-index: 6;
+  margin: 0;
+  max-width: 88%;
+  padding: 0.5rem 0.9rem;
+  border: 1px solid color-mix(in srgb, var(--accent) 50%, var(--line));
+  border-radius: 10px;
+  background: var(--bg-1);
+  color: var(--ink);
+  font-size: 0.9rem;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
+  pointer-events: none;
+}
+.mdm-lightbox-toast[hidden] { display: none; }
 .mdm-lightbox-toolbar {
   display: flex;
   align-items: center;
@@ -460,7 +485,7 @@ html[data-theme-scheme="light"] .mdm-lightbox-codehost {
   padding: 0.35rem;
   border: 1px solid var(--line);
   border-radius: 8px;
-  background: var(--panel-strong, var(--bg-0));
+  background: var(--bg-1);
   box-shadow: 0 10px 26px rgba(0, 0, 0, 0.35);
   z-index: 3;
 }
@@ -733,6 +758,8 @@ body > div:not([id]):has(> svg[aria-roledescription="error"]) {
   margin: 0.35rem 0 0.15rem;
   color: #e06c75;
 }
+.markdown-body .mdm-chart-note { margin: 0.35rem 0 0.15rem; }
+.markdown-body .mdm-svg-figure { text-align: left; }
 .markdown-body img.mdm-img-missing { min-height: 28px; border: 1px dashed var(--line); }
 .markdown-body .katex-display { overflow-x: auto; overflow-y: hidden; padding: 0.2rem 0; }
 
@@ -748,21 +775,24 @@ body > div:not([id]):has(> svg[aria-roledescription="error"]) {
 .hljs-meta, .hljs-deletion { color: #ffa657; }
 .hljs-emphasis { font-style: italic; }
 .hljs-strong { font-weight: 700; }
-/* 浅色主题：换回 GitHub 浅色配色 */
+/* 浅色主题与导出长图（固定白底）：换回 GitHub 浅色配色 */
+:is(html[data-theme-scheme="light"], .mdm-export-light) .hljs { color: #24292e; }
+:is(html[data-theme-scheme="light"], .mdm-export-light) :is(.hljs-comment, .hljs-quote) { color: #6a737d; }
+:is(html[data-theme-scheme="light"], .mdm-export-light) :is(.hljs-keyword, .hljs-selector-tag, .hljs-literal, .hljs-type) { color: #d73a49; }
+:is(html[data-theme-scheme="light"], .mdm-export-light) :is(.hljs-string, .hljs-attr, .hljs-addition) { color: #032f62; }
+:is(html[data-theme-scheme="light"], .mdm-export-light) :is(.hljs-number, .hljs-built_in, .hljs-builtin-name, .hljs-variable, .hljs-template-variable) { color: #005cc5; }
+:is(html[data-theme-scheme="light"], .mdm-export-light) :is(.hljs-title, .hljs-section, .hljs-name) { color: #6f42c1; }
+:is(html[data-theme-scheme="light"], .mdm-export-light) .hljs-tag { color: #22863a; }
+:is(html[data-theme-scheme="light"], .mdm-export-light) :is(.hljs-meta, .hljs-deletion) { color: #b31d28; }
 html[data-theme-scheme="light"] .markdown-body pre { background: rgba(0, 0, 0, 0.06); }
-html[data-theme-scheme="light"] .hljs { color: #24292e; }
-html[data-theme-scheme="light"] .hljs-comment, html[data-theme-scheme="light"] .hljs-quote { color: #6a737d; }
-html[data-theme-scheme="light"] .hljs-keyword, html[data-theme-scheme="light"] .hljs-selector-tag,
-html[data-theme-scheme="light"] .hljs-literal, html[data-theme-scheme="light"] .hljs-type { color: #d73a49; }
-html[data-theme-scheme="light"] .hljs-string, html[data-theme-scheme="light"] .hljs-attr,
-html[data-theme-scheme="light"] .hljs-addition { color: #032f62; }
-html[data-theme-scheme="light"] .hljs-number, html[data-theme-scheme="light"] .hljs-built_in,
-html[data-theme-scheme="light"] .hljs-builtin-name, html[data-theme-scheme="light"] .hljs-variable,
-html[data-theme-scheme="light"] .hljs-template-variable { color: #005cc5; }
-html[data-theme-scheme="light"] .hljs-title, html[data-theme-scheme="light"] .hljs-section,
-html[data-theme-scheme="light"] .hljs-name { color: #6f42c1; }
-html[data-theme-scheme="light"] .hljs-tag { color: #22863a; }
-html[data-theme-scheme="light"] .hljs-meta, html[data-theme-scheme="light"] .hljs-deletion { color: #b31d28; }
+.mdm-export-light {
+  --ink: #1a2738;
+  --muted: #55657c;
+  --line: rgba(26, 39, 56, 0.2);
+  --accent: #1a7f74;
+  background: #fff;
+}
+.markdown-body.mdm-export-light pre { background: #f1f3f5; }
 
 /* 表格工具条：放大 / 下载 CSV / HTML */
 .mdm-table-wrap {
