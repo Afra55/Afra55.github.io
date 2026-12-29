@@ -56,6 +56,9 @@ t("空态写明图表、文件夹和做不到的事", () => {
   assert.ok(html.includes("打开文件夹"));
   assert.ok(html.includes("二维码"));
   assert.ok(html.includes("瓦片地图"));
+  assert.ok(html.includes("公式") && html.includes("Bootstrap"));
+  assert.ok(html.includes("先选一次它所在的文件夹"));
+  assert.ok(!html.includes("二维码和公式"));
   assert.ok(css.includes(".empty-support"));
 });
 

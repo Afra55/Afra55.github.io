@@ -83,7 +83,7 @@
     mdfigure: { src: "./lib/md-figure.js", probe: () => typeof globalThis.DevToolsMdFigure === "object" },
     mdcharts: { src: "./lib/md-charts.js", probe: () => typeof globalThis.DevToolsMdCharts === "object" },
     ...Object.fromEntries(
-      ["json5", "graphviz", "plantuml", "echarts", "vega", "chartjs", "zenuml", "wavedrom", "markmap", "d2", "flowchart", "nomnoml", "abc", "plotly", "bytefield", "svgbob"].map(
+      ["json5", "graphviz", "plantuml", "echarts", "vega", "chartjs", "zenuml", "wavedrom", "markmap", "d2", "flowchart", "nomnoml", "abc", "plotly", "bytefield", "svgbob", "mathjax"].map(
         (n) => [`mdchart-${n}`, { src: `./vendor/mdcharts/${n}.js`, probe: () => Boolean(globalThis.DevToolsMdChartVendors?.[n]) }]
       )
     ),

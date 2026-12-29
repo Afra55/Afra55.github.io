@@ -108,8 +108,48 @@
     return v.renderString(text, opts);
   }
 
-  const PU_SCRIPTS = new Set(["themes.js", "openiconic.js", "emoji.js", "c4.min.js", "azure.min.js", "archimate.min.js", "eip.min.js"]);
+  const PU_SCRIPTS = new Set([
+    "themes.js", "openiconic.js", "emoji.js",
+    "c4.min.js", "azure.min.js", "archimate.min.js", "eip.min.js",
+    "bootstrap.min.js", "bootstrap1.12.1.min.js", "bootstrap1.13.1.min.js",
+    "k8s.min.js", "kubernetes.min.js", "domainstory.min.js",
+    // material2.1.19 只含 DomainStory 用到的几个图标
+    "material2.1.19.min.js", "material7.min.js", "material7.4.47.min.js",
+  ]);
   const PU_IMG_LIMIT = 4 * 1024 * 1024;
+  const NO_FOLDER = "打开文件夹后才能读取 PlantUML 的本地文件";
+
+  // ---- 公式：MathJax 在本地排成矢量 SVG ----
+  async function mathLib() {
+    const mj = await load("mathjax");
+    mj.reset();
+    return mj;
+  }
+
+  /** 排一个公式：视图框 1000 单位 = 1em */
+  function mathSvg(mj, src, kind, em, display = true) {
+    const body = String(src || "").trim();
+    if (!body) throw new Error("公式是空的");
+    if (body.length > 5000) throw new Error("公式太长");
+    const svg = mj.convert(body, kind, display).cloneNode(true);
+    const vb = (svg.getAttribute("viewBox") || "").split(/\s+/).map(Number);
+    const w = Math.max(1, Math.ceil((vb[2] / 1000) * em));
+    const h = Math.max(1, Math.ceil((vb[3] / 1000) * em));
+    if (w > 4000 || h > 4000) throw new Error("公式太大");
+    for (const a of ["role", "focusable", "style"]) svg.removeAttribute(a);
+    svg.setAttribute("width", String(w));
+    svg.setAttribute("height", String(h));
+    svg.setAttribute("overflow", "visible");
+    return svg;
+  }
+
+  function paintMath(svg, color) {
+    const g = svg.querySelector(":scope > g");
+    if (!g) return svg;
+    g.setAttribute("fill", color);
+    g.setAttribute("stroke", color);
+    return svg;
+  }
 
   function chartCtx() {
     return window.__mdChartCtx || null;
@@ -136,14 +176,20 @@
     const ctx = chartCtx();
     const bare = localChartRef(ref);
     if (!bare) throw new Error(`只读取当前文件夹里的文件：${String(ref || "").slice(0, 60)}`);
-    if (!ctx?.read) throw new Error("打开文件夹后才能读取 PlantUML 的本地文件");
+    if (!ctx?.read) {
+      ctx?.missing?.(bare);
+      throw new Error(NO_FOLDER);
+    }
     const hit = await ctx.read(bare, from || ctx.docPath || "");
-    if (!hit?.blob) throw new Error(`当前文件夹里找不到 ${bare}`);
+    if (!hit?.blob) {
+      ctx.missing?.(bare);
+      throw new Error(`当前文件夹里找不到 ${bare}`);
+    }
     return hit;
   }
 
   /** 本地图片改成 data URL；PlantUML 自己读不到文件夹里的图 */
-  async function embedPlantumlImages(text) {
+  async function embedPlantumlImages(text, from) {
     const jobs = [];
     const re = /<img\b([^>]*?)>/gi;
     let m;
@@ -151,47 +197,181 @@
     for (const job of jobs) {
       const src = (job.inner.match(/^\s*:\s*([^"{]+)/) || job.inner.match(/\bsrc\s*=\s*"([^"]+)"/i) || job.inner.match(/\bsrc\s*=\s*([^\s"{]+)/i) || [])[1];
       if (!src || /^data:/i.test(src.trim())) continue;
-      const hit = await readChartFile(src.trim(), chartCtx()?.docPath || "");
+      const hit = await readChartFile(src.trim(), from || chartCtx()?.docPath || "");
       const url = await blobDataUrl(hit.blob, hit.path || src);
       text = text.replace(job.raw, job.raw.replace(src, url));
     }
     return text;
   }
 
+  const cssColor = (v) => (/^#?[a-z0-9]{1,24}$/i.test(v) ? (CSS.supports("color", v) ? v : CSS.supports("color", `#${v}`) ? `#${v}` : "") : "");
+
+  /** @startmath（AsciiMath）/ @startlatex（TeX）：整张图就是一个公式 */
+  async function plantumlFormula(text, scheme) {
+    const m = text.match(/^@start(math|latex)\b[^\n]*\n([\s\S]*?)\n?@end\1\s*$/i);
+    if (!m) throw new Error("公式图要以 @startmath / @startlatex 开头，并以 @endmath / @endlatex 结尾");
+    const p = PALETTE[scheme];
+    let scale = 1;
+    let maxW = 0;
+    let maxH = 0;
+    let color = p.ink;
+    let bg = "";
+    const lines = [];
+    for (const raw of m[2].split(/\r?\n/)) {
+      const line = raw.trim();
+      let hit;
+      if ((hit = line.match(/^scale\s+([\d.]+)$/i))) scale = Math.min(Math.max(Number(hit[1]) || 1, 0.2), 8);
+      else if ((hit = line.match(/^scale\s+(?:max\s+)?(\d+)\s+(width|height)$/i))) {
+        if (hit[2].toLowerCase() === "width") maxW = Number(hit[1]);
+        else maxH = Number(hit[1]);
+      } else if ((hit = line.match(/^scale\s+max\s+(\d+)\*(\d+)$/i))) [maxW, maxH] = [Number(hit[1]), Number(hit[2])];
+      else if ((hit = line.match(/^(?:color|colour)\s+(\S+)$/i)) && cssColor(hit[1])) color = cssColor(hit[1]);
+      else if ((hit = line.match(/^background(?:color|colour)?\s+(\S+)$/i)) && cssColor(hit[1])) bg = cssColor(hit[1]);
+      else if (!/^'/.test(line)) lines.push(raw);
+    }
+    const mj = await mathLib();
+    const kind = m[1].toLowerCase() === "math" ? "ascii" : "tex";
+    const svg = paintMath(mathSvg(mj, lines.join("\n"), kind, 20 * scale, true), color);
+    let w = Number(svg.getAttribute("width"));
+    let h = Number(svg.getAttribute("height"));
+    const k = Math.min(1, maxW ? maxW / w : 1, maxH ? maxH / h : 1);
+    w = Math.ceil(w * k);
+    h = Math.ceil(h * k);
+    const pad = 12;
+    svg.setAttribute("x", String(pad));
+    svg.setAttribute("y", String(pad));
+    svg.setAttribute("width", String(w));
+    svg.setAttribute("height", String(h));
+    const W = w + pad * 2;
+    const H = h + pad * 2;
+    const inner = new XMLSerializer().serializeToString(svg);
+    return `<svg xmlns="${SVG_NS}" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">${bg ? `<rect width="${W}" height="${H}" fill="${bg}"/>` : ""}${inner}</svg>`;
+  }
+
+  /** 占位图：PlantUML 按它的尺寸留位置，画完再换成矢量公式 */
+  function mathMarker(w, h, n) {
+    const c = document.createElement("canvas");
+    c.width = w;
+    c.height = h;
+    const g = c.getContext("2d");
+    g.fillStyle = `rgb(${n & 255}, ${(n >> 8) & 255}, 1)`;
+    g.fillRect(0, 0, 1, 1);
+    return c.toDataURL("image/png");
+  }
+
+  async function embedPlantumlMath(text, math) {
+    if (!/<(math|latex)>/i.test(text)) return text;
+    math.mj ??= await mathLib();
+    return text.replace(/\/'[\s\S]*?'\/|^[ \t]*'[^\n]*|<(math|latex)>([\s\S]*?)<\/\1>/gim, (raw, tag, body) => {
+      if (!tag) return raw;
+      if (math.items.size >= 200) throw new Error("一张图里的公式太多");
+      const kind = tag.toLowerCase() === "math" ? "ascii" : "tex";
+      const svg = mathSvg(math.mj, body.replace(/\s*\r?\n\s*/g, " "), kind, 15, true);
+      const url = mathMarker(Number(svg.getAttribute("width")), Number(svg.getAttribute("height")), math.items.size + 1);
+      math.items.set(url, svg);
+      return `<img:${url}>`;
+    });
+  }
+
+  /** 公式颜色跟着旁边的文字走；找不到文字就用主题色 */
+  function nearbyInk(svg, img, fallback) {
+    const x = Number(img.getAttribute("x")) || 0;
+    const y = Number(img.getAttribute("y")) || 0;
+    const h = Number(img.getAttribute("height")) || 0;
+    let best = null;
+    let dist = 120;
+    for (const t of svg.querySelectorAll("text[fill]")) {
+      if (t.closest?.("[transform]") !== img.closest("[transform]")) continue;
+      const ty = Number(t.getAttribute("y"));
+      const tx = Number(t.getAttribute("x"));
+      const d = Math.abs(ty - (y + h * 0.75)) * 3 + Math.min(Math.abs(tx - x), Math.abs(tx - x - Number(img.getAttribute("width"))));
+      if (d < dist) {
+        dist = d;
+        best = t.getAttribute("fill");
+      }
+    }
+    return best || fallback;
+  }
+
+  function placePlantumlMath(markup, math, scheme) {
+    if (!math.items.size) return markup;
+    const svg = parseSvg(markup);
+    const count = new Map();
+    for (const t of svg.querySelectorAll("text[fill]")) count.set(t.getAttribute("fill"), (count.get(t.getAttribute("fill")) || 0) + 1);
+    const common = [...count].sort((a, b) => b[1] - a[1])[0]?.[0] || (scheme === "dark" ? "#FFFFFF" : "#000000");
+    let placed = 0;
+    for (const img of [...svg.querySelectorAll("image")]) {
+      const url = img.getAttribute("href") || img.getAttribute("xlink:href");
+      const f = math.items.get(url);
+      if (!f) continue;
+      const ink = nearbyInk(svg, img, common);
+      const node = svg.ownerDocument.importNode(paintMath(f.cloneNode(true), ink), true);
+      for (const a of ["x", "y", "width", "height"]) node.setAttribute(a, img.getAttribute(a));
+      img.replaceWith(node);
+      placed += 1;
+    }
+    if (!placed) throw new Error("这里的公式没法画出来");
+    return new XMLSerializer().serializeToString(svg);
+  }
+
   async function plantuml(source, scheme) {
+    let text = source.trim();
+    if (/^@start(math|latex)\b/i.test(text)) return plantumlFormula(text, scheme);
+    const ctx = chartCtx();
     const V = await load("graphviz");
     window.PLANTUML_VIZ = V;
     window.PLANTUML_STDLIB_BASE = F.chartVendorUrl("");
     window.PLANTUML_STDLIB_LOADER = (url, _ok, err) => {
+      // 只给 DomainStory 用的 material2.1.19：单独引用时不冒充完整 Material
+      if (url === "material2.1.19.min.js" && !/<\s*domainstory\//i.test(text) && !math.fromDomain) {
+        err("未内置完整的 material2.1.19，可改用 <material7/…>");
+        return true;
+      }
       if (PU_SCRIPTS.has(url)) return false;
       err(`未内置 ${url}`);
       return true;
     };
+    const math = { mj: null, items: new Map(), fromDomain: false };
+    let loadErr = "";
+    const prepare = async (body, from) => embedPlantumlMath(await embedPlantumlImages(body, from), math);
     window.PLANTUML_FILE_LOADER = (path, from, ok, fail) => {
       readChartFile(path, from)
-        .then(async (hit) => ok(hit.path || path, await hit.blob.text()))
-        .catch((err) => fail(err?.message || String(err)));
+        .then(async (hit) => {
+          const body = await hit.blob.text();
+          if (/<qrcode[\s:]/i.test(body)) throw new Error("二维码暂不支持");
+          if (/<\s*domainstory\//i.test(body)) math.fromDomain = true;
+          const at = hit.path || path;
+          ok(at, await prepare(body, at));
+        })
+        .catch((err) => {
+          loadErr = err?.message || String(err);
+          fail(loadErr);
+        });
       return true;
     };
     const lib = await load("plantuml");
-    let text = source.trim();
     if (!/^@start\w+/m.test(text)) text = `@startuml\n${text}\n@enduml`;
     if (/<qrcode[\s:]/i.test(text)) throw new Error("二维码暂不支持");
     if (/!include(?:url|sub)?\s+<?https?:/i.test(text)) throw new Error("不能联网读取外部 include");
-    text = await embedPlantumlImages(text);
+    text = await prepare(text);
     const svg = await new Promise((resolve, reject) =>
       lib.renderToString(text.split(/\r?\n/), resolve, (m) => reject(new Error(String(m))), { dark: scheme === "dark" })
     );
+    if (loadErr && /^(公式|二维码)/.test(loadErr)) throw new Error(loadErr);
     const err = plantumlError(svg);
-    const plain = `${err} ${String(svg).replace(/<[^>]+>/g, " ")}`;
+    const plain = `${err} ${String(svg).replace(/<[^>]+>/g, " ")}`.replace(/&lt;/g, "<").replace(/&gt;/g, ">");
     const miss = plain.match(/cannot include\s+(\S+)/i);
     if (miss && /^</.test(miss[1])) throw new Error(`未内置 ${miss[1]}`);
-    if (miss) throw new Error(chartCtx()?.read ? `当前文件夹里读不到 ${miss[1]}` : "打开文件夹后才能读取 PlantUML 的本地文件");
+    if (miss) {
+      if (!loadErr) ctx?.missing?.(miss[1]);
+      throw new Error(ctx?.read ? `当前文件夹里读不到 ${miss[1]}` : NO_FOLDER);
+    }
     if (err) throw new Error(err);
     if (/Can't find file|cannot load stdlib|只读取当前文件夹|打开文件夹后才能|当前文件夹里找不到|不能联网/i.test(plain)) {
       throw new Error(plain.replace(/\s+/g, " ").trim().slice(0, 160));
     }
-    return svg;
+    if (/未内置完整的/.test(plain)) throw new Error("未内置完整的 material2.1.19，可改用 <material7/…>");
+    return placePlantumlMath(svg, math, scheme);
   }
 
   /** PlantUML 把语法错误也画成一张图：认出来改走错误提示 */
@@ -529,8 +709,49 @@
       merged.scene = { bgcolor: p.bg, ...(layout.scene || {}) };
     }
     const topo = needTopo ? F.chartVendorUrl("") : "data:,";
-    const url = await lib.toImage({ data, layout: merged, config: { topojsonURL: topo, plotlyServerURL: "about:blank" } }, { format: "svg", width: w, height: h });
+    const fig = { data, layout: merged };
+    const tex = plotlyTex(fig);
+    const config = { topojsonURL: topo, plotlyServerURL: "about:blank", typesetMath: Boolean(tex) };
+    if (tex) {
+      const mj = await mathLib();
+      for (const body of tex) mj.convert(body, "tex", false);
+      window.MathJax = mj.plotly;
+    }
+    const url = await lib.toImage({ ...fig, config }, { format: "svg", width: w, height: h });
     return decodeURIComponent(url.slice(url.indexOf(",") + 1));
+  }
+
+  /**
+   * Plotly 的公式：整段是 $…$ 才排版。
+   * 文字里夹着 $ 的（「价格 $5 到 $9」）若交给 Plotly 会丢掉前后文字，改成原样显示 $。
+   * @returns {string[]|null} 要排版的公式
+   */
+  function plotlyTex(fig) {
+    const found = [];
+    const edits = [];
+    const TEXT_KEYS = /^(text|texts|name|label|labels|title|subtitle|ticktext|x|y|ids|parents|categoryarray)$/;
+    const visit = (node, key, depth) => {
+      if (!node || typeof node !== "object" || depth > 64) return;
+      for (const k of Object.keys(node)) {
+        const v = node[k];
+        const name = Array.isArray(node) ? key : k;
+        if (v && typeof v === "object") visit(v, name, depth + 1);
+        if (typeof v !== "string" || !/\$[^$]*\$/.test(v) || /^data:/i.test(v)) continue;
+        const pure = v.trim().match(/^\$+([^$]+)\$+$/);
+        if (pure && pure[1].trim() && TEXT_KEYS.test(name)) {
+          const body = pure[1].trim();
+          found.push(body);
+          const next = `$${body}$`;
+          edits.push(() => (node[k] = k === "title" ? { text: next } : next));
+        } else edits.push(() => (node[k] = v.replace(/\$/g, "&#36;")));
+      }
+    };
+    visit(fig.layout, "", 0);
+    visit(fig.data, "", 0);
+    if (!found.length) return null;
+    if (found.length > 300) throw new Error("一张图里的公式太多");
+    for (const edit of edits) edit();
+    return [...new Set(found)];
   }
 
   async function bytefield(source, scheme) {

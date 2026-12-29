@@ -160,9 +160,9 @@
         v: 1,
         kind: source.kind,
         handle: source.kind === "handle" ? source.handle : null,
-        rootHandle: source.root?.handle || null,
+        rootHandle: source.root?.handle || pendingRestore?.handle || null,
         folder: Boolean(source.root?.handle && source.root.docs),
-        docPath: source.docPath || "",
+        docPath: (!source.root && pendingRestore?.docPath) || source.docPath || "",
         mdmId: source.mdmId || "",
         mdmMode: source.mdmMode || "",
         fileName: source.fileName || currentName || "",
@@ -538,6 +538,7 @@
     source.fileMtime = 0;
     source.watchText = "";
     source.root = null;
+    pendingRestore = null;
     mdmDirHandleTried = false;
     mdmDirHandleCache = null;
   }
@@ -752,7 +753,8 @@
       const file = await handle.getFile();
       const text = await readTextFile(file);
       if (isBlank(text)) return false;
-      if (!place.root) place = (await knownPlace(handle)) || place;
+      if (!place.root) place = { ...(await knownPlace(handle, file.name, text)), ...(place.restore ? { restore: place.restore } : {}) };
+      pendingRestore = place.root ? null : place.restore || null;
       source.kind = "handle";
       source.handle = handle;
       source.mdmId = "";
@@ -1002,7 +1004,7 @@
     };
   }
 
-  /** 用过的文件夹记在本机：以后单独打开里面的 .md，图片自动带上 */
+  /** 用过的文件夹记在本机：以后单独打开里面的 .md，图片和 !include 自动带上 */
   const ROOTS_KEY = "roots-v1";
   async function knownRoots() {
     const list = await sessionIdbGet(ROOTS_KEY).catch(() => null);
@@ -1016,39 +1018,199 @@
       await sessionIdbSet(ROOTS_KEY, [handle, ...list].slice(0, 8));
     } catch (_) {}
   }
-  async function knownPlace(fileHandle) {
+  /** 某篇文档配过的文件夹：即使选的是旁边的 assets 文件夹，下次也能接上 */
+  const DOC_ROOTS_KEY = "doc-roots-v1";
+  /** 没有文件夹句柄的浏览器：只在本次打开页面期间记住 */
+  const sessionRoots = new Map();
+  async function docRoots() {
+    const list = await sessionIdbGet(DOC_ROOTS_KEY).catch(() => null);
+    return Array.isArray(list) ? list : [];
+  }
+  async function sameDoc(rec, file, name) {
+    if (file && rec.file) return rec.file.isSameEntry(file).catch(() => false);
+    return rec.name === name;
+  }
+  async function rememberDocRoot(root, docPath) {
+    const name = source.fileName;
+    if (!name) return;
+    if (!root.handle) {
+      if (root.name) sessionRoots.set(name, { root, docPath });
+      return;
+    }
+    const file = source.handle || null;
+    try {
+      const list = [];
+      for (const rec of await docRoots()) if (!(await sameDoc(rec, file, name))) list.push(rec);
+      await sessionIdbSet(DOC_ROOTS_KEY, [{ name, file, root: root.handle, docPath, t: Date.now() }, ...list].slice(0, 40));
+    } catch (_) {}
+  }
+
+  async function readGranted(dir) {
+    return !dir?.queryPermission || (await dir.queryPermission({ mode: "read" }).catch(() => "denied")) === "granted";
+  }
+
+  /** 记过的文件夹：能读就直接接上；浏览器收回了权限就留给用户点一下 */
+  async function knownPlace(fileHandle, name, text) {
+    name = name || fileHandle?.name || "";
+    const doc = MP.parseFrontMatter(String(text || "")).body;
+    const wants = MP.collectRawRefs(doc).length > 0 || chartLocalRefs(doc).length > 0;
+    if (!wants) return null;
+    const mem = !fileHandle && sessionRoots.get(name);
+    if (mem) return mem;
+    const bound = [];
+    for (const rec of await docRoots()) if (rec.root && (await sameDoc(rec, fileHandle, name))) bound.push(rec);
+    for (const rec of bound) {
+      const check = fileHandle && rec.file ? undefined : text;
+      if (await readGranted(rec.root)) {
+        if (!(await rootStillThere(rec, check))) continue;
+        return { root: dirRoot(rec.root), docPath: rec.docPath || name };
+      }
+      // 刚点过「打开」时常能当场要回权限
+      if (navigator.userActivation?.isActive && (await ensureHandlePermission(rec.root, "read"))) {
+        if (await rootStillThere(rec, check)) return { root: dirRoot(rec.root), docPath: rec.docPath || name };
+        continue;
+      }
+      return { restore: { handle: rec.root, docPath: rec.docPath || name } };
+    }
     const mdmDir = await mdmIdbGet("kv", MDM_DIR_KEY).catch(() => null);
     for (const dir of [...(await knownRoots()), mdmDir]) {
       if (!dir?.resolve) continue;
       try {
-        if (dir.queryPermission && (await dir.queryPermission({ mode: "read" })) !== "granted") continue;
-        const at = await dir.resolve(fileHandle);
-        if (at?.length) return { root: dirRoot(dir), docPath: at.join("/") };
+        if (!(await readGranted(dir))) {
+          // 权限被收回时仍能按路径认出这篇
+          if (fileHandle) {
+            const at = await dir.resolve(fileHandle).catch(() => null);
+            if (at?.length) {
+              if (navigator.userActivation?.isActive && (await ensureHandlePermission(dir, "read"))) return { root: dirRoot(dir), docPath: at.join("/") };
+              return { restore: { handle: dir, docPath: at.join("/") } };
+            }
+          }
+          continue;
+        }
+        if (fileHandle) {
+          const at = await dir.resolve(fileHandle);
+          if (at?.length) return { root: dirRoot(dir), docPath: at.join("/") };
+        } else {
+          const path = await findSameDoc(dirRoot(dir), name, text, true);
+          if (path) return { root: dirRoot(dir), docPath: path };
+        }
       } catch (_) {}
     }
     return null;
   }
 
+  async function rootStillThere(rec, text) {
+    try {
+      await rec.root.keys().next();
+      const file = rec.docPath ? await fileHandleAt(rec.root, rec.docPath).catch(() => null) : null;
+      if (!file) return !(rec.file && rec.docPath && rec.docPath !== rec.name);
+      // 只有文件名可认时，内容对不上就不接，免得串到别的同名文档
+      return text == null || sameMdText(await readTextFile(await file.getFile()), text);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /** 只有文件名时，在文件夹里找出这篇的位置；exact 要求内容也一样 */
+  async function findSameDoc(root, name, text, exact = false) {
+    let hits;
+    if (root.files) hits = [...root.files.keys()].filter((p) => MP.baseOfPath(p) === name);
+    else if (await root.handle.getFileHandle(name).catch(() => null)) hits = [name];
+    else hits = (await listFolderDocs({ handle: root.handle }).catch(() => [])).filter((p) => MP.baseOfPath(p) === name);
+    let fallback = "";
+    for (const p of hits.slice(0, 20)) {
+      fallback ||= p;
+      const file = await root.read(p).catch(() => null);
+      if (file && sameMdText(await readTextFile(file), text)) return p;
+    }
+    return exact ? "" : fallback;
+  }
+
+  /** PlantUML 代码块里引用的本地文件 */
+  function chartLocalRefs(text) {
+    const out = [];
+    for (const m of String(text || "").matchAll(/^[ \t>]*(`{3,}|~{3,})[ \t]*(?:plantuml|puml|uml)\b[^\n]*\n([\s\S]*?)^[ \t>]*\1/gim)) {
+      const body = m[2];
+      const add = (ref) => {
+        const r = String(ref || "").trim().replace(/^["']|["']$/g, "").split("!")[0];
+        if (r && !/^(<|[a-z][a-z0-9+.-]*:|\/)/i.test(r) && !r.includes("$") && !r.includes("%") && !out.includes(r)) out.push(r);
+      };
+      for (const x of body.matchAll(/^[ \t>]*!include(?:_many|_once|sub)?[ \t]+(\S+)/gim)) add(x[1]);
+      for (const x of body.matchAll(/<img\b([^>]*?)>/gi)) add((x[1].match(/^\s*:\s*([^"{]+)/) || x[1].match(/\bsrc\s*=\s*"([^"]+)"/i) || x[1].match(/\bsrc\s*=\s*([^\s"{]+)/i) || [])[1]);
+      for (const x of body.matchAll(/%load_json\(\s*["']([^"']+)["']/gi)) add(x[1]);
+    }
+    return out;
+  }
+
+  let missingAssets = [];
+  let missingChart = new Set();
+  let chartScan = 0;
+  let bannerClosed = false;
+  /** 等用户重新授权的、以前记住的文件夹 */
+  let pendingRestore = null;
+  const pickBtn = $("#mr-assets-pick");
+
   function showMissingAssets(refs) {
-    if (!assetBanner) return;
+    missingAssets = refs;
+    paintAssetBanner();
+  }
+
+  function paintAssetBanner() {
+    if (!assetBanner || pendingRef || bannerClosed) return;
     const canPick = source.kind === "handle" || source.kind === "blob";
+    const refs = [...new Set([...missingAssets, ...missingChart])];
     assetBanner.hidden = !refs.length || !canPick;
     if (assetBanner.hidden) return;
     const names = refs.slice(0, 3).join("、") + (refs.length > 3 ? " …" : "");
-    assetText.textContent = source.root
-      ? `还有 ${refs.length} 个图片 / 媒体没找到：${names}。可换个文件夹再试。`
-      : `本文有 ${refs.length} 个相对路径的图片 / 媒体（${names}）。浏览器不允许网页自动读同目录文件，选一次所在文件夹即可显示；下次直接拖入整个文件夹就能一次看全。`;
+    const what = missingChart.size ? (missingAssets.length ? "图片或图表用到的本地文件" : "图表用到的本地文件") : "图片 / 媒体";
+    const restore = !source.root && pendingRestore;
+    if (pickBtn) pickBtn.textContent = restore ? `继续使用「${restore.handle.name || "上次的文件夹"}」` : "选择所在文件夹";
+    if (source.root) assetText.textContent = `还有 ${refs.length} 个${what}没找到：${names}。可换个文件夹再试。`;
+    else if (restore) assetText.textContent = `这篇之前配过文件夹「${restore.handle.name || "上次的文件夹"}」，浏览器需要你再确认一次，才能带上其中的${what}（${names}）。`;
+    else {
+      const later = typeof window.showDirectoryPicker === "function"
+        ? "选一次所在文件夹即可显示，本机会记住，下次打开这篇会自动带上。"
+        : "选一次所在文件夹即可显示；这个浏览器记不住文件夹，刷新后要再选一次。";
+      assetText.textContent = `本文有 ${refs.length} 个相对路径的${what}（${names}）。浏览器不允许网页自动读同目录文件，${later}`;
+    }
+  }
+
+  /** 不用等图表画完就提示缺哪些 !include */
+  async function scanChartRefs() {
+    const seq = (chartScan += 1);
+    const found = new Set();
+    if (source.kind === "handle" || source.kind === "blob") {
+      for (const ref of chartLocalRefs(source.watchText)) {
+        const hit = await readChartLocal(ref, source.docPath).catch(() => null);
+        if (!hit) found.add(ref);
+      }
+    }
+    if (seq !== chartScan) return;
+    missingChart = found;
+    paintAssetBanner();
+  }
+
+  function noteChartMiss(ref) {
+    if (missingChart.has(ref)) return;
+    missingChart.add(ref);
+    paintAssetBanner();
   }
 
   /** 等用户选好文件夹再继续打开的链接 */
   let pendingRef = "";
 
-  async function useAssetRoot(root, docPath) {
+  async function useAssetRoot(root, docPath, { remember = true } = {}) {
     void rememberRoot(root.handle);
     source.root = root;
     source.docPath = docPath || source.fileName;
+    pendingRestore = null;
+    bannerClosed = false;
+    if (remember) await rememberDocRoot(root, source.docPath);
     const eng = await ensureEngine();
+    missingChart = new Set();
+    chartScan += 1;
     await eng.loadAssets();
+    if (!pendingRef) await scanChartRefs();
     await eng.redrawCharts();
     schedulePersistSession();
     const ref = pendingRef;
@@ -1057,6 +1219,17 @@
   }
 
   async function pickAssetRoot() {
+    if (pendingRestore && !source.root) {
+      const r = pendingRestore;
+      pendingRestore = null;
+      if ((await ensureHandlePermission(r.handle, "read")) && (await rootStillThere({ root: r.handle }))) {
+        await useAssetRoot(dirRoot(r.handle), r.docPath);
+        return;
+      }
+      toast("没拿到原来那个文件夹的权限，请重新选一次");
+      paintAssetBanner();
+      return;
+    }
     if (typeof window.showDirectoryPicker !== "function") {
       dirMode = "assets";
       dirInput?.click();
@@ -1064,15 +1237,22 @@
     }
     try {
       const dir = await window.showDirectoryPicker({ mode: "read", ...(source.handle ? { startIn: source.handle } : {}) });
-      const at = source.handle ? await dir.resolve(source.handle).catch(() => null) : null;
-      await useAssetRoot(dirRoot(dir), at?.join("/"));
+      const root = dirRoot(dir);
+      if (source.handle) {
+        const at = await dir.resolve(source.handle).catch(() => null);
+        await useAssetRoot(root, at?.join("/"));
+      } else {
+        await useAssetRoot(root, await findSameDoc(root, source.fileName, source.watchText));
+      }
     } catch (err) {
       if (err?.name !== "AbortError") setError(err?.message || String(err));
     }
   }
 
-  $("#mr-assets-pick")?.addEventListener("click", () => void pickAssetRoot());
+  pickBtn?.addEventListener("click", () => void pickAssetRoot());
   $("#mr-assets-close")?.addEventListener("click", () => {
+    pendingRef = "";
+    bannerClosed = true;
     assetBanner.hidden = true;
   });
   /** dirInput 这次是打开文件夹，还是给当前文档补图片 */
@@ -1088,8 +1268,7 @@
       void openFolder(root).catch((err) => setError(err?.message || String(err)));
       return;
     }
-    const at = [...files.keys()].find((path) => MP.baseOfPath(path) === source.fileName);
-    void useAssetRoot(root, at);
+    void findSameDoc(root, source.fileName, source.watchText).then((at) => useAssetRoot(root, at));
   });
 
   /** 文件夹里的文档路径：逐层找，跳过隐藏目录和依赖目录，最多看 4000 项 */
@@ -1188,7 +1367,7 @@
         for (const it of files) extra.set(it.name, it.file || (await it.handle.getFile()));
         const prev = source.root;
         const add = filesRoot(extra);
-        await useAssetRoot({ ...add, read: async (p) => (await add.read(p)) || (await prev?.read(p).catch(() => null)) || null }, source.docPath);
+        await useAssetRoot({ ...add, read: async (p) => (await add.read(p)) || (await prev?.read(p).catch(() => null)) || null }, source.docPath, { remember: false });
         return;
       }
       setError("请选择或拖入 .md / .txt 文件，或包含它们的文件夹");
@@ -1208,8 +1387,9 @@
     root.docs = docs;
     // 只选了多篇文档、没带图片时，仍先找记过的文件夹
     if (main.handle && !dirs.length && files.every((it) => isDocName(it.name))) {
-      const known = await knownPlace(main.handle);
-      if (known) return openFromHandle(main.handle, known);
+      const file = await main.handle.getFile().catch(() => null);
+      const known = file && (await knownPlace(main.handle, main.name, await readTextFile(file)));
+      if (known?.root) return openFromHandle(main.handle, known);
     }
     return openInRoot(root, main.name);
   }
@@ -1260,13 +1440,15 @@
   /** 记住此刻这篇和滚动位置，返回重新打开它的函数 */
   function rememberHere() {
     const here = { ...source };
+    const restore = pendingRestore;
     const name = currentName;
     const y = getScrollY();
     return async () => {
-      if (here.kind === "handle") await openFromHandle(here.handle, here);
+      if (here.kind === "handle") await openFromHandle(here.handle, { ...here, restore });
       else if (here.kind === "mdm") await openMdmDoc({ id: here.mdmId, mode: here.mdmMode, fileName: here.fileName, text: here.watchText });
       else {
         Object.assign(source, here);
+        pendingRestore = restore;
         await openText(here.watchText, name);
       }
       setScrollY(y);
@@ -1308,6 +1490,7 @@
     if (!open) {
       if (source.kind !== "mdm" && !source.root) {
         pendingRef = ref;
+        if (pickBtn) pickBtn.textContent = pendingRestore ? `继续使用「${pendingRestore.handle.name || "上次的文件夹"}」` : "选择所在文件夹";
         assetText.textContent = `要打开「${name}」，先选一次本文所在的文件夹（浏览器不允许网页自动读同目录文件）。`;
         assetBanner.hidden = false;
         assetBanner.scrollIntoView({ block: "center" });
@@ -1343,7 +1526,17 @@
       outline: outlineBody,
       toast,
       resolveAsset: resolveAssetBlob,
-      chartContext: () => ({ docPath: source.docPath || source.fileName, read: readChartLocal }),
+      chartContext: () => {
+        const root = source.root;
+        const name = source.fileName;
+        return {
+          docPath: source.docPath || source.fileName,
+          read: source.kind === "mdm" || root ? readChartLocal : null,
+          missing: (ref) => {
+            if (source.root === root && source.fileName === name) noteChartMiss(ref);
+          },
+        };
+      },
       onMissing: showMissingAssets,
       onTaskToggle: toggleTaskInCurrentDoc,
       onOpenRef: (ref) => void openRef(ref),
@@ -1365,12 +1558,19 @@
     document.title = `${currentName} · MD 阅读`;
     if (titleEl) titleEl.textContent = doc.title || currentName.replace(/\.(md|markdown|txt)$/i, "") || currentName;
     if (assetBanner) assetBanner.hidden = true;
+    pendingRef = "";
+    bannerClosed = false;
+    missingAssets = [];
+    missingChart = new Set();
+    chartScan += 1;
     syncFolderDocs();
     showDocUi(true);
     const y = preserveScroll ? getScrollY() : 0;
     try {
       const eng = await ensureEngine();
-      await eng.render(doc.body);
+      const shown = eng.render(doc.body);
+      void scanChartRefs();
+      await shown;
       if (preserveScroll) {
         setScrollY(y);
         requestAnimationFrame(() => setScrollY(y));
@@ -1394,6 +1594,8 @@
     if (isBlank(text)) return false;
     // <input>/无 handle：无法再读盘，清掉跟盘源
     clearWatchSource();
+    if (!place.root) place = (await knownPlace(null, name, text)) || place;
+    pendingRestore = place.root ? null : place.restore || null;
     source.kind = "blob";
     source.fileName = name;
     source.docPath = place.docPath || name;
@@ -1635,10 +1837,12 @@
     btn.hidden = false;
     btn.onclick = async () => {
       // 图片所在的文件夹也一起要回权限
-      if (!place.root && sess.rootHandle && (await ensureHandlePermission(sess.rootHandle, "read"))) {
-        place.root = dirRoot(sess.rootHandle);
-        place.docPath = sess.docPath;
-        if (sess.folder) await listFolderDocs(place.root).catch(() => null);
+      if (!place.root && sess.rootHandle) {
+        if (await ensureHandlePermission(sess.rootHandle, "read")) {
+          place.root = dirRoot(sess.rootHandle);
+          place.docPath = sess.docPath;
+          if (sess.folder) await listFolderDocs(place.root).catch(() => null);
+        } else place.restore = { handle: sess.rootHandle, docPath: sess.docPath };
       }
       void openFromHandle(sess.handle, place);
     };
@@ -1663,6 +1867,7 @@
       if (root && sess.folder) await listFolderDocs(root).catch(() => null);
       if (sess.kind === "handle" && sess.handle) {
         const place = { root, docPath: root ? sess.docPath : "" };
+        if (!root && sess.rootHandle) place.restore = { handle: sess.rootHandle, docPath: sess.docPath };
         if (!(await granted(sess.handle))) {
           offerResume(sess, place);
           return false;
@@ -1685,6 +1890,13 @@
         source.root = root;
         source.fileMtime = Number(sess.fileMtime) || 0;
         source.watchText = String(sess.text || "");
+        if (!root) {
+          const known = sess.rootHandle ? { restore: { handle: sess.rootHandle, docPath: sess.docPath } } : await knownPlace(null, name, source.watchText);
+          if (known?.root) {
+            source.root = known.root;
+            source.docPath = known.docPath || name;
+          } else pendingRestore = known?.restore || null;
+        }
         await openText(source.watchText, name);
         toast("已恢复上次阅读内容");
         return true;

@@ -62,6 +62,24 @@ t("每种图表都有渲染器和本地库，并登记懒加载", () => {
   assert.ok(read("about.js").includes("依赖清单加载中"));
 });
 
+t("公式库和新增标准库都在本地，许可证写清楚", () => {
+  const lazyList = lazy.match(/\[("json5"[^\]]*)\]\.map/)[1];
+  assert.ok(lazyList.includes('"mathjax"'));
+  assert.ok(read("vendor/mdcharts/mathjax.js").startsWith("(function(){var global={},MathJax;"));
+  const scripts = [...charts.match(/const PU_SCRIPTS = new Set\(\[([\s\S]*?)\]\);/)[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+  const libs = JSON.parse(read("scripts/build-mdcharts.cjs").match(/const STDLIBS = (\[[^\]]*\])/)[1]);
+  for (const lib of [...libs, "material7.4.47", "material2.1.19"]) assert.ok(scripts.includes(`${lib}.min.js`), lib);
+  for (const f of scripts) assert.ok(fs.existsSync(path.join(root, "vendor", "mdcharts", f)), f);
+  for (const no of ["awslib", "gcp", "gcp2026", "logos", "office", "tupadr3", "material"]) {
+    assert.ok(!fs.existsSync(path.join(root, "vendor", "mdcharts", `${no}.min.js`)), no);
+  }
+  assert.ok(!read("vendor/mdcharts/material7.4.47.min.js").includes('"brandlogo/'));
+  const licenses = read("vendor/mdcharts/LICENSES.txt");
+  for (const name of ["mathjax-full@3.2.2", "Bootstrap Icons", "kubernetes-PlantUML", "plantuml-kubernetes-sprites", "DomainStory-PlantUML", "Material Design Icons"]) {
+    assert.ok(licenses.includes(name), name);
+  }
+});
+
 t("热力图不再被地图规则误拦，瓦片地图仍拒绝", () => {
   assert.ok(!charts.includes("/map|mapbox/"));
   assert.ok(charts.includes("scattermap"));
