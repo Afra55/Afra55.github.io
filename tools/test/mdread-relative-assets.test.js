@@ -41,4 +41,13 @@ t("引用按文档所在目录解析", () => {
   assert.ok(app.includes("resolveAsset: resolveAssetBlob"));
 });
 
+t("单篇文件记住配过的文件夹，!include 缺文件也提示", () => {
+  assert.ok(app.includes('DOC_ROOTS_KEY = "doc-roots-v1"'));
+  assert.ok(app.includes("await knownPlace(handle, file.name, text)"));
+  assert.ok(app.includes("await knownPlace(null, name, text)"));
+  assert.ok(app.includes("await rememberDocRoot(root, source.docPath)"));
+  assert.ok(app.includes("function chartLocalRefs"));
+  assert.ok(app.includes("noteChartMiss(ref)"));
+});
+
 console.log(`mdread-relative-assets.test.js: ${n} passed`);
