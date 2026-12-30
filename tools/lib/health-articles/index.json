@@ -20,6 +20,16 @@
       "tags": ["写作", "去AI味", "短故事", "番茄小说"],
       "file": "lib/health-articles/fanqie-writing-playbook.json",
       "summary": "把此前学过的短故事写作课和去 AI 味笔记合成一份，之后每天的新学习继续并进这一份。"
+    },
+    {
+      "id": "baozimiao-ai-video-rules",
+      "title": "包子喵日记 · AI 短视频全量知识库与制作规则",
+      "subtitle": "遇见神兽系列 · 角色锁死 · 11秒快切 · 写实摄影 · 变现与发布全手册",
+      "author": "Elliot & 包子喵短视频",
+      "published": "2026-12-30",
+      "tags": ["AI短视频", "包子喵日记", "遇见神兽", "制作规则", "增长变现"],
+      "file": "lib/health-articles/baozimiao-ai-video-rules.json",
+      "summary": "遇见神兽系列全量制作规则：角色锁死、11 秒快切、写实摄影、变现选品与发布红线。"
     }
   ]
 }

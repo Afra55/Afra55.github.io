@@ -18,6 +18,26 @@
       file: "lib/health-articles/jgj-longevity-16.json",
       summary: "张至顺道长一系金刚功、长寿功十六式自学对照：各部功效、做法、注意与动作演示动图。",
     },
+    {
+      id: "fanqie-writing-playbook",
+      title: "短故事写作与去 AI 味实战手册",
+      subtitle: "番茄短故事 · 写作规范与去 AI 味笔记合订",
+      author: "无眼之王",
+      published: "2026-12-30",
+      tags: ["写作", "去AI味", "短故事", "番茄小说"],
+      file: "lib/health-articles/fanqie-writing-playbook.json",
+      summary: "把此前学过的短故事写作课和去 AI 味笔记合成一份，之后每天的新学习继续并进这一份。",
+    },
+    {
+      id: "baozimiao-ai-video-rules",
+      title: "包子喵日记 · AI 短视频全量知识库与制作规则",
+      subtitle: "遇见神兽系列 · 角色锁死 · 11秒快切 · 写实摄影 · 变现与发布全手册",
+      author: "Elliot & 包子喵短视频",
+      published: "2026-12-30",
+      tags: ["AI短视频", "包子喵日记", "遇见神兽", "制作规则", "增长变现"],
+      file: "lib/health-articles/baozimiao-ai-video-rules.json",
+      summary: "遇见神兽系列全量制作规则：角色锁死、11 秒快切、写实摄影、变现选品与发布红线。",
+    },
   ];
 
   let indexPrefetch = null;
@@ -223,6 +243,13 @@
     bindGifLoaders(root);
   }
 
+  function disclaimerText(a, copyNote) {
+    const healthDefault = "文中功效为传统养生说法，不能替代医疗诊断与治疗。";
+    if (a.disclaimer === undefined) return `${copyNote}；${healthDefault}`;
+    const custom = String(a.disclaimer || "").trim();
+    return custom ? `${copyNote}；${esc(custom)}` : copyNote;
+  }
+
   function renderArticleBody(a) {
     const tags = (a.tags || []).map((t) => `<span class="hr-tag">${esc(t)}</span>`).join("");
     const coverSrc = assetUrl(a.cover);
@@ -242,7 +269,7 @@
           ${sourceLink}
         </div>
         <div class="hr-tags">${tags}</div>
-        <p class="hint tight hr-disclaimer">${copyNote}；文中功效为传统养生说法，不能替代医疗诊断与治疗。</p>
+        <p class="hint tight hr-disclaimer">${disclaimerText(a, copyNote)}</p>
       </header>
       ${renderToc(a.sections || [])}
       <div class="hr-body">${(a.sections || []).map(renderSection).join("")}</div>
