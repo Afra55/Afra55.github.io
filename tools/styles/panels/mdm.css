@@ -135,6 +135,7 @@
 .mdm-tag-item .mdm-chip { margin: 0; }
 .mdm-chip.is-active { background: color-mix(in srgb, var(--accent) 22%, transparent); color: var(--ink); border-color: var(--accent); }
 .mdm-list { display: flex; flex-direction: column; gap: 0.25rem; margin-top: 0.35rem; }
+.mdm-list-wrap { contain: layout style; }
 .mdm-batchbar { display: flex; flex-wrap: wrap; gap: 0.3rem; align-items: center; padding: 0.3rem 0.4rem; border: 1px solid var(--accent); border-radius: 8px; margin-top: 0.35rem; }
 .mdm-batchbar[hidden] { display: none !important; }
 .mdm-item.is-selected { background: color-mix(in srgb, var(--accent) 30%, transparent); border-color: var(--accent); }
@@ -144,6 +145,7 @@
   height: 56px; overflow: hidden;
   padding: 0.45rem 0.55rem; border: 1px solid transparent; border-radius: 8px;
   background: transparent; color: var(--ink); cursor: pointer;
+  content-visibility: auto; contain-intrinsic-size: 56px;
 }
 .mdm-item-body { display: flex; flex-direction: column; gap: 0.1rem; min-width: 0; flex: 1 1 auto; }
 .mdm-drag-handle {
@@ -633,6 +635,8 @@ body.mdm-immersive #mdm .mdm-main { min-height: 0; }
 .mdm-editor-wrap[data-mode="split"] .mdm-splitter { display: block; }
 .mdm-splitter:hover { background: linear-gradient(var(--accent), var(--accent)) center / 3px 100% no-repeat; }
 .mdm-preview { overflow: auto; min-height: 0; padding: 0.8rem 1rem; }
+.mdm-preview > * { content-visibility: auto; contain-intrinsic-size: auto 2.8rem; }
+.mdm-preview-pending { margin: 0.4rem 0; }
 .mdm-empty-hint { padding: 0 0.6rem 0.5rem; }
 
 .mdm-outline { padding: 0.6rem 0.7rem; overflow: auto; }

@@ -1568,6 +1568,10 @@
     const y = preserveScroll ? getScrollY() : 0;
     try {
       const eng = await ensureEngine();
+      // 长文同步渲染会堵住标题/目录切换；先让界面画一帧
+      if (doc.body.length > 8000) {
+        await new Promise((resolve) => requestAnimationFrame(() => resolve()));
+      }
       const shown = eng.render(doc.body);
       void scanChartRefs();
       await shown;
