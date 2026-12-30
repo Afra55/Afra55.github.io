@@ -10,6 +10,16 @@
       "cover": "lib/health-articles/jgj-longevity-16/assets/cover.webp",
       "file": "lib/health-articles/jgj-longevity-16.json",
       "summary": "张至顺道长一系金刚功、长寿功十六式自学对照：各部功效、做法、注意与动作演示动图。"
+    },
+    {
+      "id": "fanqie-writing-playbook",
+      "title": "短故事写作与去 AI 味实战手册",
+      "subtitle": "番茄短故事 · 写作规范与去 AI 味笔记合订",
+      "author": "无眼之王",
+      "published": "2026-12-30",
+      "tags": ["写作", "去AI味", "短故事", "番茄小说"],
+      "file": "lib/health-articles/fanqie-writing-playbook.json",
+      "summary": "把此前学过的短故事写作课和去 AI 味笔记合成一份，之后每天的新学习继续并进这一份。"
     }
   ]
 }
