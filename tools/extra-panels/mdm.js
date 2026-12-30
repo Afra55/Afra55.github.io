@@ -983,6 +983,7 @@
 
     function renderSidebar() {
       if (state.trashMode) {
+        listPaintKey = "";
         if (els.tags) els.tags.innerHTML = "";
         if (els.list) {
           els.list.innerHTML =
@@ -1005,6 +1006,7 @@
         return;
       }
       if (state.historyMode) {
+        listPaintKey = "";
         if (els.tags) els.tags.innerHTML = "";
         if (els.list) {
           els.list.innerHTML =
@@ -1325,6 +1327,11 @@
 
     const LIST_ROW_H = 56;
     let listRaf = 0;
+    /** 列表内容指纹：切换文档只改选中态，窗口没变就别整表 innerHTML */
+    let listPaintKey = "";
+    function listItemsKey(items) {
+      return items.map((it) => it.id).join(",");
+    }
     /** 列表虚拟化：条目多时只渲染可视区，避免万级 DOM 卡顿 */
     function renderList() {
       if (!els.list) return;
@@ -1370,10 +1377,23 @@
           parts.push(untagged.map(itemHtml).join(""));
         }
         if (truncated) parts.push(`<div class="hint tight">分组内容过多，仅显示前 ${rows} 条，可用标签筛选缩小范围</div>`);
+        const tagKey = (state.index.tags || []).map((t) => `${t.id}:${t.name}`).join(",");
+        const groupedKey = `tag|${state.activeTag}|${state.sort}|${listItemsKey(items)}|${tagKey}|${rows}|${truncated ? 1 : 0}`;
+        if (groupedKey === listPaintKey && els.list.querySelector(".mdm-item, .mdm-group-head, .hint")) {
+          updateItemClasses();
+          return;
+        }
+        listPaintKey = groupedKey;
         els.list.innerHTML = parts.length ? parts.join("") : `<span class="hint tight">还没有文档</span>`;
         return;
       }
       if (!wrap || items.length <= 60) {
+        const allKey = `all|${state.activeTag}|${state.sort}|${listItemsKey(items)}`;
+        if (allKey === listPaintKey && (items.length ? els.list.querySelector(".mdm-item") : els.list.querySelector(".hint"))) {
+          updateItemClasses();
+          return;
+        }
+        listPaintKey = allKey;
         els.list.innerHTML = items.length
           ? items.map(itemHtml).join("")
           : `<span class="hint tight">还没有文档</span>`;
@@ -1383,6 +1403,12 @@
       const total = items.length;
       const start = Math.max(0, Math.floor(wrap.scrollTop / LIST_ROW_H) - 6);
       const end = Math.min(total, start + Math.ceil(viewH / LIST_ROW_H) + 12);
+      const virtKey = `virt|${state.activeTag}|${state.sort}|${listItemsKey(items)}|${start}|${end}`;
+      if (virtKey === listPaintKey && els.list.querySelector(".mdm-item")) {
+        updateItemClasses();
+        return;
+      }
+      listPaintKey = virtKey;
       const topPad = start * LIST_ROW_H;
       const bottomPad = Math.max(0, (total - end) * LIST_ROW_H);
       els.list.innerHTML =
@@ -1529,8 +1555,8 @@
             schedulePreview();
             scheduleAutoSave();
           }
-          if (u.docChanged || u.selectionSet) {
-            updateDocStats(u.state.doc.toString(), u.state.selection.main);
+          if ((u.docChanged || u.selectionSet) && !state.suppressEditorChange) {
+            scheduleDocStats();
           }
         })
       );
@@ -1762,13 +1788,84 @@
       }, delay);
     }
 
+    let previewPaintSeq = 0;
+    let previewRenderGen = 0;
+    let previewWaiters = [];
+    function notifyPreviewReady() {
+      const waiters = previewWaiters;
+      previewWaiters = [];
+      for (const fn of waiters) fn();
+    }
+    function waitPreviewReady() {
+      if (state.viewMode === "edit" || !state.previewStale) return Promise.resolve();
+      return new Promise((resolve) => previewWaiters.push(resolve));
+    }
+    function cancelDeferredPreview() {
+      previewPaintSeq += 1;
+      window.clearTimeout(state.previewTimer);
+    }
+    /** 复制 / 锚点跳转前若预览还没跟上，立刻补渲 */
+    function ensurePreviewRendered() {
+      if (!els.preview) return;
+      if (!state.previewStale && els.preview.childElementCount) return;
+      cancelDeferredPreview();
+      state.previewStale = false;
+      renderPreview();
+      renderOutline();
+      notifyPreviewReady();
+    }
+    /**
+     * 切换文档后：先让标题/列表/编辑器画出来，再渲染预览。
+     * 纯编辑模式预览是隐藏的，长文同步渲染会把切换卡住。
+     */
+    function scheduleOpenPreview() {
+      cancelDeferredPreview();
+      previewRenderGen += 1; // 立刻作废上一篇还在排队的图表，避免切换后预览被旧图堵住
+      const seq = previewPaintSeq;
+      const opened = openSeq;
+      if (state.viewMode === "edit") {
+        state.previewStale = true;
+        if (els.preview) els.preview.replaceChildren();
+        notifyPreviewReady();
+        return;
+      }
+      state.previewStale = true;
+      if (els.preview) {
+        const hint = document.createElement("p");
+        hint.className = "hint tight mdm-preview-pending";
+        hint.textContent = "正在渲染预览…";
+        els.preview.replaceChildren(hint);
+      }
+      const run = () => {
+        if (seq !== previewPaintSeq || opened !== openSeq) return;
+        if (state.viewMode === "edit") {
+          state.previewStale = true;
+          notifyPreviewReady();
+          return;
+        }
+        state.previewStale = false;
+        renderPreview();
+        renderOutline();
+        notifyPreviewReady();
+      };
+      window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(() => {
+          if (seq !== previewPaintSeq) return;
+          const len = state.view?.state?.doc ? state.view.state.doc.length : 0;
+          if (len > 8000) window.setTimeout(run, 0);
+          else run();
+        });
+      });
+    }
+
     function renderPreview(_force) {
       if (!els.preview) return;
+      const gen = ++previewRenderGen;
       const src = getEditorText();
       // 含公式且 KaTeX 尚未加载：按需加载后重渲一次（避免开工具就下载 KaTeX）
       if (!katexReady && !window.markdownItKatex && /\$[^$\n]+\$|\$\$[\s\S]*?\$\$|(?:```|~~~)[ \t]*math\b/i.test(src)) {
         void ensureKatex().then((ok) => {
-          if (ok) renderPreview();
+          if (ok && gen === previewRenderGen) renderPreview();
         });
       }
       els.preview.replaceChildren(F.parkRelativeAssets(renderMarkdown(src), isRelativeRef));
@@ -1782,12 +1879,18 @@
       applyHeadingAnchors(els.preview);
       F.noteUnsupportedCharts(els.preview);
       addSvgFigures();
-      addCodeCopyButtons();
-      addTableToolbars();
       refreshOutlineHeads();
-      updateDocStats(src, state.view?.state.selection.main);
-      void resolvePreviewAssets();
-      void renderMermaidBlocks();
+      scheduleDocStats();
+      const finishChrome = () => {
+        if (gen !== previewRenderGen || !els.preview) return;
+        addCodeCopyButtons();
+        addTableToolbars();
+        void resolvePreviewAssets();
+        void renderMermaidBlocks(gen);
+      };
+      // 长文先把正文铺上，按钮/图片/图表下一帧再补，避免切换后预览长时间空白
+      if (src.length > 20000) window.requestAnimationFrame(finishChrome);
+      else finishChrome();
     }
 
     function fmtWhen(ts) {
@@ -1813,6 +1916,17 @@
       els.docStats.textContent = `${words} 词 · ${chars} 字符 · ${lines} 行${
         mins ? ` · 约 ${mins} 分钟` : ""
       }${selN ? ` · 选中 ${selN} 字符` : ""}`;
+    }
+
+    let statsTimer = 0;
+    /** 长文每次按键/切换都跑全文词数会卡住；合并到下一小段再算 */
+    function scheduleDocStats() {
+      window.clearTimeout(statsTimer);
+      statsTimer = window.setTimeout(() => {
+        const view = state.view;
+        if (!view) return;
+        updateDocStats(view.state.doc.toString(), view.state.selection.main);
+      }, 120);
     }
 
     // ---- 本地资源（图片/视频/音频/附件，存在所选文件夹里，相对路径引用） ----
@@ -2488,7 +2602,7 @@
       return div;
     }
 
-    async function renderMermaidBlocks() {
+    async function renderMermaidBlocks(gen = previewRenderGen) {
       if (!els.preview) return;
       const blocks = F.chartBlocks(els.preview);
       if (!blocks.length) {
@@ -2504,25 +2618,29 @@
         else pending.push({ pre, chart });
       }
       for (const { pre, chart } of pending) {
+        if (gen !== previewRenderGen) return;
         if (!pre.isConnected) continue; // 已被下一次重渲换掉
         try {
-          const svg = await drawMermaid(chart.source, scheme, chart);
-          if (!pre.isConnected) continue;
+          const svg = await drawMermaid(chart.source, scheme, chart, gen);
+          if (!svg) continue;
+          if (gen !== previewRenderGen || !pre.isConnected) continue;
           clearMermaidBlockError(pre);
           mountMermaidFigure(pre, svg, chart, scheme);
         } catch (err) {
           if (pre.isConnected) markMermaidBlockError(pre, err, chart.source, chart.kind);
         }
+        await new Promise((r) => window.requestAnimationFrame(r));
       }
       // 画的途中切了主题：补一次
-      await recolorCharts();
+      if (gen === previewRenderGen) await recolorCharts();
     }
 
     let mermaidQueue = Promise.resolve();
     /** 逐张排队：mermaid.initialize 是全局的，预览与导出并发会串主题 */
     const chartKey = ({ kind, lang, source }, scheme) => (kind === "mermaid" ? `${scheme}::${source}` : `${scheme}::${kind}/${lang}::${kind === "plantuml" ? currentDocPath() + "::" : ""}${source}`);
-    function drawMermaid(source, scheme, chart = { kind: "mermaid", lang: "mermaid", source }) {
+    function drawMermaid(source, scheme, chart = { kind: "mermaid", lang: "mermaid", source }, previewGen) {
       const job = mermaidQueue.then(async () => {
+        if (previewGen != null && previewGen !== previewRenderGen) return "";
         const key = chartKey(chart, scheme);
         const cached = state.mermaidCache.get(key);
         if (cached) return cached;
@@ -3954,11 +4072,15 @@
       ({ edit: els.modeEdit, split: els.modeSplit, preview: els.modePreview }[state.viewMode] || els.modeEdit)?.classList.add("is-active");
       applySplit();
       if (state.viewMode !== "edit") {
+        cancelDeferredPreview();
         if (state.previewStale) state.previewStale = false;
         // 用户点「预览/分屏」= 明确要看：大文档也直接渲染，勿再卡「仍然渲染一次」
         renderPreview(true);
         renderOutline();
+        notifyPreviewReady();
       } else {
+        cancelDeferredPreview();
+        state.previewStale = true;
         renderOutline();
       }
       CMresize();
@@ -4104,21 +4226,27 @@
         setErr(`「${item.title}」的 .md 文件不存在（可能被移动或删除）。已按空文档打开，保存会重新创建。`);
       } else state.bodyCache.set(id, fm.body);
       updateSaveBtn();
-      renderPreview();
       renderOutline();
-      renderBacklinks();
+      scheduleDocStats();
+      scheduleBacklinks();
       els.empty && (els.empty.hidden = true);
       // 只更新选中态，别整表重建：否则单击会把列表 DOM 换掉，双击事件凑不起来（无法双击改名）
       updateItemClasses();
       renderMeta();
       closeSideDrawer();
+      scheduleOpenPreview();
     }
 
     /** 从正文链接打开；带 #标题 的打开后定位过去 */
     async function openLinkedDoc(id, ref) {
       await openDoc(id);
       const hash = String(ref || "").split("#")[1];
-      if (hash && state.currentId === id) F.findHeading(els.preview, hash)?.scrollIntoView({ block: "start" });
+      if (!hash || state.currentId !== id) return;
+      if (state.viewMode !== "edit") {
+        await waitPreviewReady();
+        ensurePreviewRendered();
+      }
+      F.findHeading(els.preview, hash)?.scrollIntoView({ block: "start" });
     }
 
     /** @param {{ auto?: boolean }} [opts] auto：空库自动给的白纸，没动过就不算未保存 */
@@ -4145,10 +4273,11 @@
       state.dirty = !auto;
       if (els.title) els.title.value = item.title;
       setEditorText("");
-      renderPreview();
       renderOutline();
-      renderBacklinks();
+      scheduleDocStats();
+      scheduleBacklinks();
       renderSidebar();
+      scheduleOpenPreview();
       updateSaveBtn();
       els.empty && (els.empty.hidden = true);
       closeSideDrawer();
@@ -4202,9 +4331,10 @@
         item.fileMtime = mt;
         setEditorText(editorBody(fm));
         state.bodyCache.set(item.id, fm.body);
-        renderPreview();
         renderOutline();
-        renderBacklinks();
+        scheduleDocStats();
+        scheduleBacklinks();
+        scheduleOpenPreview();
         pushMdReadLive(item, text);
         toast("检测到外部修改，已重新加载");
       } catch (_) {
@@ -4324,8 +4454,8 @@
         // 阅读页若正打开此文：跟盘/跟保存
         pushMdReadLive(item, full);
         // 细粒度更新：只改当前行；按修改时间排序时顺序会变，才整表重建
-        if (state.sort === "updated") renderSidebar();
-        else if (!updateItemRow(item)) renderSidebar();
+        if (state.sort === "updated") renderList();
+        else updateItemRow(item);
         const refs = !isNew && nextName !== oldName ? await updateIncomingRefs(oldName, nextName) : 0;
         if (refs) await saveIndexToStorage();
         if (silent) {
@@ -10151,6 +10281,7 @@
     /** 复制预览到剪贴板：HTML（带格式，媒体内联为 data URL）+ 纯文本（Markdown 源码） */
     async function copyPreviewToClipboard() {
       if (!els.preview) return;
+      ensurePreviewRendered();
       try {
         const inv = new Map();
         for (const [rel, url] of assetUrlCache) inv.set(url, rel);
